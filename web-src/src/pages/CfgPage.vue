@@ -15,6 +15,7 @@ import { useIsMobile } from "../lib/useMediaQuery";
 import type { ConfigItem } from "../lib/types";
 
 const isMobile = useIsMobile();
+const isCream = computed(() => S.skin === "cream");
 const saving = ref(false);
 const secretEditing = reactive<Record<string, boolean>>({});
 const secretToClear = ref<ConfigItem | null>(null);
@@ -100,6 +101,7 @@ const restartRequired = computed(() => S.cfgItems.some(it => it.key in S.cfgDraf
     <section class="page-heading">
       <div><h1>全局参数</h1><p>{{ isMobile ? "保存后按提示重载插件" : "这里只保留两个平台共用的权限名单、Token 与中心数据库连接；群规则都在「群与服务器」。" }}</p></div>
       <UiButton v-if="!isMobile" kind="line" :disabled="!S.cfgItems.length" @click="openDialog('json-config')"><UiIcon name="braces" :size="16" />查看 JSON</UiButton>
+      <button v-else-if="isCream" class="cfg-cream-json" type="button" aria-label="查看全局 JSON" :disabled="!S.cfgItems.length" @click="openDialog('json-config')"><UiIcon name="braces" :size="15" /></button>
     </section>
     <ActivationPanel />
     <p class="cfg-guidance"><UiIcon name="info" :size="15" /><span>修改后统一保存，再按提示重载插件生效。请避免同时在 AstrBot 原生表单中编辑。</span></p>
@@ -110,7 +112,11 @@ const restartRequired = computed(() => S.cfgItems.some(it => it.key in S.cfgDraf
         <span><b>{{ group.title }}</b><small v-if="isCollapsed(group.title)">{{ group.items.length }} 项设置 · 点击展开</small></span>
         <UiIcon :name="isCollapsed(group.title) ? 'chevron-down' : 'chevron-up'" :size="18" />
       </button>
-      <div v-else class="cfg-section-heading"><h2>{{ group.title }}</h2><span v-if="!isMobile">{{ DESCRIPTIONS[group.title] || S.cfgSections.find(s => s.title === group.title)?.desc }}</span></div>
+      <div v-else class="cfg-section-heading">
+        <span v-if="isCream" class="cfg-cream-section-icon"><UiIcon name="sliders" :size="17" /></span>
+        <h2>{{ group.title }}</h2><span v-if="!isMobile">{{ DESCRIPTIONS[group.title] || S.cfgSections.find(s => s.title === group.title)?.desc }}</span>
+        <span v-if="isCream" class="cfg-cream-count">{{ group.items.length }} 项</span>
+      </div>
       <div v-if="!isCollapsed(group.title)" class="cfg-fields">
         <div v-for="it in group.items" :key="it.key" class="cfg-field-wrap">
           <div class="cfg-field" :class="{ 'is-text': !it.secret && !['bool', 'list'].includes(it.type), 'is-secret': it.secret }">
@@ -137,7 +143,7 @@ const restartRequired = computed(() => S.cfgItems.some(it => it.key in S.cfgDraf
         </div>
       </div>
     </section>
-    <UiButton v-if="isMobile" kind="line" :disabled="!S.cfgItems.length" @click="openDialog('json-config')"><UiIcon name="braces" :size="16" />查看 JSON</UiButton>
+    <UiButton v-if="isMobile && !isCream" kind="line" :disabled="!S.cfgItems.length" @click="openDialog('json-config')"><UiIcon name="braces" :size="16" />查看 JSON</UiButton>
     <UiNotice v-if="S.error" tone="bad">{{ S.error }}</UiNotice>
     <section v-if="!isMobile && S.cfgItems.length" class="cfg-savebar" aria-live="polite">
       <UiIcon :name="dirtyCount ? 'alert-circle' : 'check-circle'" :size="18" :class="dirtyCount ? 'pending-icon' : 'saved-icon'" />

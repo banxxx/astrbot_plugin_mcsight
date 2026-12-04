@@ -50,6 +50,7 @@ from ..features.player_status.checker import query_one
 from ..utils import mod_http, platform_activation, official_runtime
 from ..utils.official_binding_service import BindingScope
 from ..utils.official_core import OfficialError
+from ..utils.official_queries import mcstatus_address
 from ..utils.official_transport import ModTarget, TransportError, V2ModClient
 from ..utils.bind_rule import validate as validate_bind_rule
 from ..utils.host_validator import normalize_host_input, validate_host
@@ -219,6 +220,7 @@ def _group_payload(gid: str) -> dict:
         "file": _storage_label(gid),
         "storage": "onebot/config.sqlite3",
         "alias": snapshot["alias"],
+        "weight": snapshot["weight"],
         "servers": [_server_view(s) for s in servers],
         "mod_count": sum(1 for s in servers if wm.has_mod_api(s)),
         "token_count": _token_count(servers),
@@ -310,9 +312,11 @@ async def view_group_update():
         return _err("群号必须是 5-12 位数字")
     if not has_group_config(gid):
         return _err("该群配置不存在")
+    if "weight" in body and (type(body["weight"]) is not int or not 0 <= body["weight"] <= 999):
+        return _err("群权重必须是 0–999 的整数。")
     cm = ConfigManager(group_id=int(gid))
     alias = str(body.get("alias") or "")
-    ok, why = cm.set_alias(alias)
+    ok, why = cm.set_alias(alias, weight=body.get("weight"))
     if not ok:
         return _err(why)
     return _ok(_group_payload(gid))
@@ -739,7 +743,8 @@ async def _read_motd(entry: dict, wm, token: str):
         else:
             reasons.append(str(payload or "模组未响应"))
     raw = await query_one(entry)
-    text, runs = motd_runs(str(raw.get("motd") or "").strip())
+    text, runs = motd_runs(raw.get("motd"))
+    runs = raw.get("motd_runs") or runs
     if text:
         return text, runs, ""
     reasons.append(str(raw.get("error") or "SLP 没返回 motd（服务器没开着？）"))
@@ -1179,9 +1184,10 @@ async def _official_motd(server, token):
         else:
             reasons.append(str(payload or "模组未响应"))
     try:
-        raw = await query_one({"host": f"{server['host']}:{server['game_port']}",
+        raw = await query_one({"host": mcstatus_address(server),
                                "name": server.get("name", ""), "remark": ""})
-        motd, runs = motd_runs(str(raw.get("motd") or "").strip())
+        motd, runs = motd_runs(raw.get("motd"))
+        runs = raw.get("motd_runs") or runs
         if motd:
             return motd, runs, ""
         reasons.append(str(raw.get("error") or "SLP 没返回 motd（服务器没开着？）"))
@@ -1676,7 +1682,7 @@ ROUTES = (
     ("summary", view_summary, ["GET"], "群与服务器总览"),
     ("group", view_group, ["GET"], "读取单个群的配置"),
     ("group/create", view_group_create, ["POST"], "创建群配置文件"),
-    ("group/update", view_group_update, ["POST"], "编辑群别名"),
+    ("group/update", view_group_update, ["POST"], "编辑群别名与排序权重"),
     ("group/delete", view_group_delete, ["POST"], "删除群配置文件"),
     ("group/flag", view_group_flag, ["POST"], "本群开关"),
     ("group/bind_rule", view_group_bind_rule, ["POST"], "绑定群名片匹配规则"),

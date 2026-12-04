@@ -92,7 +92,7 @@ export const api = {
     get<SummaryPayload>("summary", platform ? { platform } : undefined),
   group: (gid: string) => get<GroupPayload>("group", { gid }),
   groupCreate: (gid: string, alias?: string) => post<GroupPayload>("group/create", { gid, alias: alias ?? "" }),
-  groupUpdate: (gid: string, alias: string) => post<GroupPayload>("group/update", { gid, alias }),
+  groupUpdate: (gid: string, alias: string, weight: number) => post<GroupPayload>("group/update", { gid, alias, weight }),
   groupDelete: (gid: string) => post<DeleteGroupPayload>("group/delete", { gid }),
   groupFlag: (gid: string, key: GroupFlagKey, value: boolean) =>
     post<FlagPayload>("group/flag", { gid, key, value }),

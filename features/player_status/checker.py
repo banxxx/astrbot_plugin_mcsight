@@ -9,7 +9,8 @@ from typing import List, Dict, Any, Optional
 import json
 
 from ...utils import mod_http
-from ...config.server_config import clean_motd, effective_remark
+from ...config.server_config import effective_remark
+from ...utils.motd import status_motd
 
 # 状态卡片「延迟」胶囊的测速上界（裸 TCP 建连，见 ping_server）。健康服实测 26~45ms，
 # 1.2 秒留了几十倍余量；这条命令的总时长等于最慢那台的测速，一台不应答就能拖满。
@@ -114,12 +115,8 @@ async def fetch_player_stats(api_base_url: str, player_name: str, timeout: float
         return {"error": f"获取统计异常: {e}"}
 
 def motd_from_status(status) -> str:
-    """从 mcstatus 的 status 里取 MOTD 纯文本；老版本没有 to_plain() 就直接 str()"""
-    motd = getattr(status, "motd", None)
-    if motd is None:
-        return ""
-    to_plain = getattr(motd, "to_plain", None)
-    return clean_motd(to_plain() if callable(to_plain) else str(motd))
+    """兼容旧调用方的纯文本 MOTD。"""
+    return status_motd(status)[0]
 
 
 def split_explicit_port(host: str):
@@ -236,7 +233,7 @@ async def query_one(server_info: dict) -> Dict[str, Any]:
         latency = status.latency if status.latency else 0.0
         online = status.players.online
         max_players = status.players.max
-        motd = motd_from_status(status)
+        motd, runs = status_motd(status)
 
         need_query = False
         if online > 0:
@@ -265,6 +262,7 @@ async def query_one(server_info: dict) -> Dict[str, Any]:
             "host": host,
             "remark": remark,
             "motd": motd,
+            "motd_runs": runs,
             "online": online,
             "max": max_players,
             "players": players,

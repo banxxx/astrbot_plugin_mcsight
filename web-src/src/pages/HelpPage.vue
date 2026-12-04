@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted } from "vue";
 import UiBadge from "../components/UiBadge.vue";
+import UiIcon from "../components/UiIcon.vue";
 import UiNotice from "../components/UiNotice.vue";
 import { S, fail, loadCommands, loading } from "../store";
 import { useIsMobile } from "../lib/useMediaQuery";
@@ -13,9 +14,9 @@ onMounted(() => { void loadCommands().catch(fail); });
   <div class="page ref-page">
     <section class="page-heading">
       <div><h1>命令帮助</h1><p>查看命令用法、别名及使用权限。</p></div>
-      <UiBadge tone="neutral">只读</UiBadge>
+      <UiBadge tone="neutral"><UiIcon v-if="S.skin === 'cream'" name="info" :size="13" />只读</UiBadge>
     </section>
-    <UiNotice>命令说明与 /帮助 图片同源；管理权限以每条命令的标签为准。</UiNotice>
+    <UiNotice :tone="S.skin === 'cream' ? 'ok' : 'info'">命令说明与 /帮助 图片同源；管理权限以每条命令的标签为准。</UiNotice>
 
     <template v-if="isMobile">
       <section v-for="section in S.cmdSections" :key="section.title" class="ref-mobile-card">
@@ -34,7 +35,7 @@ onMounted(() => { void loadCommands().catch(fail); });
     <section v-else class="ref-table ref-help" role="table" aria-label="命令帮助">
       <div class="ref-grid ref-table-head" role="row"><span role="columnheader">命令</span><span role="columnheader">作用</span><span role="columnheader">别名</span><span role="columnheader">权限</span></div>
       <div v-for="section in S.cmdSections" :key="section.title" role="rowgroup">
-        <div class="ref-group" role="row"><div class="ref-group-content" role="cell" aria-colspan="4"><h2>{{ section.title }}</h2><span>{{ section.rows.length }} 条</span></div></div>
+        <div class="ref-group" role="row"><div class="ref-group-content" role="cell" aria-colspan="4"><h2>{{ section.title }}</h2><span class="ref-group-count">{{ section.rows.length }} 条</span><span v-if="S.skin === 'cream' && section.hint" class="ref-group-hint">{{ section.hint }}</span></div></div>
         <div v-for="(row, index) in section.rows" :key="section.title + index" class="ref-grid ref-table-row" role="row">
           <span class="ref-command" role="cell">{{ row.cmd }}</span>
           <span class="ref-note" role="cell">{{ row.desc }}</span>

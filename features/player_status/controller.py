@@ -9,12 +9,12 @@ from astrbot.api.message_components import Image as AstrImage
 from .image_generator import draw_status_pages
 from .checker import (
     fetch_from_plugin, query_one, query_all_servers, query_via_api,
-    fetch_player_stats, ping_server,
+    fetch_player_stats, ping_server, fetch_status,
     send_broadcast_via_mod, fetch_tps_via_mod
 )
 from ...config.whitelist_config import WhitelistManager
 from ...config.server_config import (
-    REMARK_SRC_MOTD, clean_motd, effective_remark, motd_runs, remark_src_of,
+    REMARK_SRC_MOTD, effective_remark, motd_runs, remark_runs_of, remark_src_of,
     is_hidden, visible_servers,
 )
 from .player_stats_generator import draw_player_stats_image
@@ -22,6 +22,7 @@ from ...utils.avatar_cache import download_avatar
 from ...utils import stats_snapshot
 from ...utils import mod_http
 from ...utils.temp_image import make_temp_png, remove_quietly
+from ...utils.motd import status_motd
 
 # ========== 工具函数 ==========
 # 合法 Minecraft 玩家名（同时也是 URL 路径/文件名的安全白名单）
@@ -96,13 +97,19 @@ async def _collect_server_status(srv: dict, wm: WhitelistManager, token: str) ->
     mod_data = payload.get("data", {}) if ok and isinstance(payload, dict) else None
 
     if mod_data:
+        motd, runs = motd_runs(mod_data.get("motd"))
+        if not motd and remark_src_of(srv) == REMARK_SRC_MOTD:
+            try:
+                motd, runs = status_motd(await fetch_status(host))
+            except Exception:
+                pass  # 仅补备注失败，继续展示模组状态与已有备注。
         return {
             "name": name,
             "host": host,
             "remark": effective_remark(srv),
             # 模组本来就把 server.getMotd() 回传了，以前拿回来直接扔掉；现在顺手给备注当值
-            "motd": clean_motd(mod_data.get("motd", "")),
-            "motd_runs": motd_runs(mod_data.get("motd", ""))[1],
+            "motd": motd,
+            "motd_runs": runs,
             "online": mod_data.get("online_players", 0),
             "max": mod_data.get("max_players", 0),
             "version": mod_data.get("version", "未知"),
@@ -151,10 +158,9 @@ def store_remark_motd(config_manager, entries: list, cards: list) -> None:
                 entry["remark_motd_runs"] = runs
             else:
                 entry.pop("remark_motd_runs", None)
-            if remark_src_of(entry) == REMARK_SRC_MOTD:
-                card["remark"] = motd
-                if runs:
-                    card["remark_runs"] = runs
+        # 无本次读数时也要遵循开关和已缓存的颜色，不能只在采集成功的分支选来源。
+        card["remark"] = effective_remark(entry)
+        card["remark_runs"] = remark_runs_of(entry)
 
 
 async def run_player_status(event: AstrMessageEvent, config_manager, target_server=None):

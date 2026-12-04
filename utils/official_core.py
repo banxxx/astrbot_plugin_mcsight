@@ -30,7 +30,7 @@ STATE_SCHEMA_VERSION = 2
 BACKUP_FORMAT = "mcsight.qq_official.backup"
 BACKUP_FORMAT_VERSION = 1
 # 每环境 SQLite 配置库的格式版本；与旧 state.json 的 STATE_SCHEMA_VERSION 无关。
-DB_SCHEMA_VERSION = 1
+DB_SCHEMA_VERSION = 2
 DB_FILE_NAME = "config.sqlite3"
 DB_TIMEOUT = 5.0
 LEGACY_DIR_NAME = "legacy"
@@ -279,6 +279,7 @@ class OfficialStore:
             config_id TEXT PRIMARY KEY,
             group_openid TEXT NOT NULL UNIQUE,
             alias TEXT NOT NULL,
+            weight INTEGER NOT NULL DEFAULT 0 CHECK (typeof(weight) = 'integer' AND weight BETWEEN 0 AND 999),
             display_group TEXT NOT NULL,
             enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
             revision INTEGER NOT NULL CHECK (revision >= 1),
@@ -475,10 +476,25 @@ class OfficialStore:
         except (sqlite3.Error, KeyError, TypeError, ValueError):
             raise OfficialError(
                 "官方配置缺损或无法读取；请恢复后重试，不会读取旧群配置。") from None
-        if (rows.get("schema_version") != str(DB_SCHEMA_VERSION)
+        if (rows.get("schema_version") not in ("1", str(DB_SCHEMA_VERSION))
                 or rows.get("environment_id") != environment
                 or revision < 0):
             raise OfficialError("官方配置数据库版本或环境不匹配，已暂停使用。")
+        if rows["schema_version"] == "1":
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                version = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
+                if version == "1":
+                    conn.execute("ALTER TABLE groups ADD COLUMN weight INTEGER NOT NULL DEFAULT 0 "
+                                 "CHECK (typeof(weight) = 'integer' AND weight BETWEEN 0 AND 999)")
+                    conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'",
+                                 (str(DB_SCHEMA_VERSION),))
+                elif version != str(DB_SCHEMA_VERSION):
+                    raise OfficialError("官方配置数据库版本或环境不匹配，已暂停使用。")
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
 
     def _rollback(self, conn):
         try:
@@ -627,10 +643,10 @@ class OfficialStore:
     def _insert_group_row(self, conn, group, position):
         conn.execute(
             "INSERT INTO groups(config_id, group_openid, alias, display_group, enabled, "
-            "revision, policy_json, position) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            "revision, policy_json, position, weight) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (group["config_id"], group["group_openid"], group["alias"],
              group["display_group"], 1 if group["enabled"] else 0, group["revision"],
-             self._policy_json(group["policy"]), position))
+             self._policy_json(group["policy"]), position, group.get("weight", 0)))
         for role in GROUP_MEMBER_ROLES:
             for member_position, user in enumerate(group[role]):
                 conn.execute(
@@ -864,7 +880,7 @@ class OfficialStore:
 
     def _read_group_rows(self, conn, *, config_id=None, group_openid=None):
         sql = ("SELECT config_id, group_openid, alias, display_group, enabled, revision, "
-               "policy_json FROM groups")
+               "policy_json, weight FROM groups")
         params = ()
         if config_id is not None:
             sql += " WHERE config_id = ?"
@@ -913,12 +929,13 @@ class OfficialStore:
                 member_map[owner][role].append(user_id)
         groups = []
         try:
-            for config_id_value, group_openid_value, alias, display_group, enabled, revision, policy_raw in rows:
+            for config_id_value, group_openid_value, alias, display_group, enabled, revision, policy_raw, weight in rows:
                 group = {
                     "config_id": config_id_value,
                     "group_openid": group_openid_value,
                     "revision": revision,
                     "alias": alias,
+                    "weight": weight,
                     "display_group": display_group,
                     "enabled": bool(enabled),
                     "servers": server_map[config_id_value],
@@ -1339,7 +1356,7 @@ class OfficialStore:
             if groups:
                 return groups[0]
             group = {"config_id": str(uuid4()), "group_openid": candidate["group_openid"],
-                     "revision": 1, "alias": alias_text(alias),
+                     "revision": 1, "alias": alias_text(alias), "weight": 0,
                      "display_group": display_group_text(display_group),
                      "enabled": False, "servers": [], "policy": self._new_policy(),
                      "administrators": [], "blacklist": [], "nickname_ignore": []}
@@ -1433,7 +1450,7 @@ class OfficialStore:
                 if count >= MAX_GROUPS:
                     raise OfficialError("官方群数量已达上限，请先删除不再使用的群配置。")
                 group = {"config_id": str(uuid4()), "group_openid": group_openid,
-                         "revision": 1, "alias": alias, "display_group": display_group,
+                         "revision": 1, "alias": alias, "weight": 0, "display_group": display_group,
                          "enabled": False, "servers": [], "policy": self._new_policy(),
                          "administrators": [], "blacklist": [], "nickname_ignore": []}
                 self._validate_group(group)
@@ -1566,7 +1583,7 @@ class OfficialStore:
         environment = uuid_value(environment)
         uuid_value(config_id)
         if not isinstance(changes, dict) or set(changes) - {
-                "alias", "display_group", "enabled", "servers", "policy", "nickname_ignore"}:
+                "alias", "weight", "display_group", "enabled", "servers", "policy", "nickname_ignore"}:
             raise OfficialError("群配置包含不支持的字段。")
         removed_servers = set()
         with self.lock, self._transaction(environment, write=True) as conn:
@@ -1576,6 +1593,8 @@ class OfficialStore:
             group = groups[0]
             self._revision(group, expected_revision)
             previous_ids = {server["server_id"] for server in group["servers"]}
+            previous_endpoints = {server["server_id"]: (server["host"], server["game_port"], server["api_port"])
+                                  for server in group["servers"]}
             changed = deepcopy(changes)
             if "alias" in changed:
                 changed["alias"] = alias_text(changed["alias"])
@@ -1596,9 +1615,9 @@ class OfficialStore:
             group["revision"] += 1
             conn.execute(
                 "UPDATE groups SET alias = ?, display_group = ?, enabled = ?, revision = ?, "
-                "policy_json = ? WHERE config_id = ?",
+                "policy_json = ?, weight = ? WHERE config_id = ?",
                 (group["alias"], group["display_group"], 1 if group["enabled"] else 0,
-                 group["revision"], self._policy_json(group["policy"]), config_id))
+                 group["revision"], self._policy_json(group["policy"]), group["weight"], config_id))
             if "nickname_ignore" in changed:
                 conn.execute(
                     "DELETE FROM group_members WHERE config_id = ? AND role = 'nickname_ignore'",
@@ -1621,6 +1640,10 @@ class OfficialStore:
                               server["api_port"], 1 if server["hidden"] else 0,
                               server["remark"], position)
                     if exists:
+                        if previous_endpoints[server["server_id"]] != (server["host"], server["game_port"], server["api_port"]):
+                            conn.execute(
+                                "UPDATE server_remarks SET remark_motd = '', remark_motd_at = 0, "
+                                "remark_motd_runs_json = NULL WHERE server_id = ?", (server["server_id"],))
                         conn.execute(
                             "UPDATE servers SET name = ?, host = ?, game_port = ?, api_port = ?, "
                             "hidden = ?, remark = ?, position = ? WHERE server_id = ?",
@@ -1671,7 +1694,7 @@ class OfficialStore:
         写入和点读仍调用 _validate_group；这里只确保页面不会因缺失字段或
         错误类型崩溃，并保留各列表/服务器的数量上限。
         """
-        keys = {"config_id", "group_openid", "revision", "alias", "display_group", "enabled",
+        keys = {"config_id", "group_openid", "revision", "alias", "weight", "display_group", "enabled",
                 "servers", "policy", "administrators", "blacklist", "nickname_ignore"}
         if (set(group) != keys or type(group["revision"]) is not int or group["revision"] < 1
                 or type(group["enabled"]) is not bool
@@ -1680,6 +1703,8 @@ class OfficialStore:
                 or not isinstance(group["alias"], str) or len(group["alias"]) > 40
                 or not isinstance(group["display_group"], str) or len(group["display_group"]) > 40):
             raise OfficialError("群配置结构无效。")
+        if type(group["weight"]) is not int or not 0 <= group["weight"] <= 999:
+            raise OfficialError("群权重必须是 0–999 的整数。")
         for field in GROUP_MEMBER_ROLES:
             values = group[field]
             if (not isinstance(values, list) or len(values) > 1000
@@ -1720,10 +1745,14 @@ class OfficialStore:
 
     @staticmethod
     def _validate_group(group):
-        keys = {"config_id", "group_openid", "revision", "alias", "display_group", "enabled", "servers", "policy",
+        # 旧 JSON 与旧备份未包含权重时补 0；已有字段仍严格校验。
+        group.setdefault("weight", 0)
+        keys = {"config_id", "group_openid", "revision", "alias", "weight", "display_group", "enabled", "servers", "policy",
                 "administrators", "blacklist", "nickname_ignore"}
         if set(group) != keys or type(group["revision"]) is not int or group["revision"] < 1 or type(group["enabled"]) is not bool:
             raise OfficialError("群配置结构无效。")
+        if type(group["weight"]) is not int or not 0 <= group["weight"] <= 999:
+            raise OfficialError("群权重必须是 0–999 的整数。")
         uuid_value(group["config_id"])
         identifier(group["group_openid"])
         group["alias"] = text(group["alias"], 40, empty=True)

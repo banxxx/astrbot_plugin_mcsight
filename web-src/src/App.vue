@@ -98,7 +98,7 @@ function openThemeFromMenu() {
       </template>
       <div class="nav-group">外观</div>
       <button type="button" class="nav-item theme-nav-item" @click="openThemeDrawer">
-        <UiIcon name="palette" :size="17" /><span>主题样式</span>
+        <UiIcon name="palette" :size="15" /><span>主题样式</span>
         <span class="nav-item-hint">{{ isCream ? "奶油" : "经典" }}</span>
       </button>
       <div class="sidebar-caption" :title="S.pluginVersion ? `MCSight v${S.pluginVersion}` : undefined">AstrBot 插件配置中心</div>
@@ -113,15 +113,15 @@ function openThemeFromMenu() {
         <button v-for="item in NAV_ITEMS" :key="item.key" type="button" class="nav-pill"
           :class="{ active: S.page === item.key }" :aria-current="S.page === item.key ? 'page' : undefined"
           @click="navigate(item.key)">
-          <UiIcon :name="item.icon" :size="17" /><span>{{ item.label }}</span>
+          <UiIcon :name="item.icon" :size="19" /><span>{{ item.label }}</span>
         </button>
       </nav>
       <div class="cream-actions">
-        <span class="admin-pill">超级管理员</span>
+        <span class="admin-pill"><UiIcon name="shield-check" :size="16" />超级管理员</span>
         <button class="theme-trigger" type="button" @click="openThemeDrawer">
-          <UiIcon name="palette" :size="17" /><span>主题样式</span>
+          <UiIcon name="palette" :size="15" /><span>主题样式</span>
         </button>
-        <UiButton kind="line" @click="openDialog('reload-plugin')"><UiIcon name="refresh" :size="16" />重载插件</UiButton>
+        <button class="cream-reload" type="button" @click="openDialog('reload-plugin')"><UiIcon name="refresh" :size="17" /><span>重载插件</span></button>
       </div>
     </header>
 
@@ -131,16 +131,27 @@ function openThemeFromMenu() {
     </header>
 
     <header v-if="isMobile && isCream" class="mobile-header cream-mobile-header">
-      <div class="mobile-brand cream-mobile-brand">
-        <span class="brand-tile small"><UiIcon name="compass" :size="20" /></span>
-        <div class="brand-copy"><b class="brand">MCSight</b><span>{{ pageLabel }}</span></div>
+      <div class="cream-mobile-top">
+        <div class="mobile-brand cream-mobile-brand">
+          <span class="brand-tile small"><UiIcon name="compass" :size="21" /></span>
+          <div class="brand-copy"><b class="brand">MCSight</b><span>AstrBot 插件配置</span></div>
+        </div>
+        <div class="mobile-head-actions">
+          <button class="mobile-icon-btn" type="button" aria-label="主题样式" @click="openThemeDrawer">
+            <UiIcon name="palette" :size="17" />
+          </button>
+          <button class="mobile-icon-btn" type="button" aria-label="页面导航" aria-haspopup="menu" :aria-expanded="menuOpen" @click="menuOpen = !menuOpen">
+            <UiIcon name="more-horizontal" :size="18" />
+          </button>
+        </div>
       </div>
-      <div class="mobile-head-actions">
-        <button class="mobile-icon-btn" type="button" aria-label="主题样式" @click="openThemeDrawer">
-          <UiIcon name="palette" :size="19" />
+      <nav class="cream-mobile-tabs" aria-label="主导航">
+        <button v-for="item in NAV_ITEMS" :key="item.key" type="button" class="cream-mobile-tab"
+          :class="{ active: S.page === item.key }" :aria-current="S.page === item.key ? 'page' : undefined"
+          @click="navigate(item.key)">
+          <UiIcon :name="item.icon" :size="17" /><span>{{ item.label }}</span>
         </button>
-        <UiButton kind="tool" icon-only aria-label="页面导航" aria-haspopup="menu" :aria-expanded="menuOpen" @click="menuOpen = !menuOpen"><UiIcon name="menu" :size="20" /></UiButton>
-      </div>
+      </nav>
     </header>
 
     <template v-if="isMobile">
@@ -216,27 +227,42 @@ function openThemeFromMenu() {
 
 /* 奶油主题：顶栏导航、居中内容与更宽的首尾列。 */
 .shell.cream { grid-template-columns:minmax(0,1fr); grid-template-rows:76px minmax(0,1fr); grid-template-areas:"header" "main"; }
-.shell.cream .content { width:100%; max-width:1180px; justify-self:center; padding:30px 40px 52px; }
+.shell.cream .content { width:100%; max-width:1260px; justify-self:center; padding:30px 40px 52px; }
 .cream-header { display:grid; grid-template-columns:minmax(170px,340px) minmax(0,1fr) minmax(250px,340px); height:76px; padding:0 40px; gap:16px; }
 .cream-brand { display:flex; align-items:center; gap:12px; min-width:0; }
 .brand-tile { display:inline-flex; flex:none; align-items:center; justify-content:center; width:40px; height:40px; border-radius:13px; background:#FBEDE7; color:#8B6FD8; border:1px solid #fff; box-shadow:0 2px 6px #5b3e7a1f; }
 .brand-tile.small { width:36px; height:36px; border-radius:11px; }
 .brand-copy { display:flex; min-width:0; flex-direction:column; gap:1px; }
-.brand-copy .brand { font-family:"Noto Serif SC","Songti SC",serif; font-size:20px; font-weight:700; line-height:1.3; }
-.brand-copy>span { color:var(--ink3); font-size:11px; line-height:1.4; white-space:nowrap; }
+.brand-copy .brand { font-family:"MCSight Serif","Noto Serif SC","Noto Serif CJK SC","Source Han Serif SC","Songti SC","STSong",serif; font-size:20px; font-weight:700; line-height:1.15; }
+.brand-copy>span { color:var(--ink3); font-size:11px; line-height:1.3; white-space:nowrap; }
 .top-nav { display:flex; min-width:0; justify-self:center; align-items:center; gap:2px; padding:5px; border-radius:999px; background:#EEE7F6; overflow-x:auto; scrollbar-width:none; }
 .top-nav::-webkit-scrollbar { display:none; }
 .nav-pill { display:inline-flex; flex:none; align-items:center; gap:7px; height:40px; padding:0 15px; border:0; border-radius:999px; background:transparent; color:var(--ink2); font:500 13px var(--ff); white-space:nowrap; cursor:pointer; transition:background var(--transition),color var(--transition),box-shadow var(--transition); }
 .nav-pill:hover { background:#fff8; color:var(--ac); }
-.nav-pill.active { background:#F1ECFB; color:#7458C4; font-weight:600; box-shadow:0 3px 8px #5b3e7a1f; outline:1px solid #fff; }
+.nav-pill.active { background:#F1ECFB; color:#7458C4; font-weight:600; box-shadow:0 3px 8px #5b3e7a1f; outline:1.5px solid #fff; }
 .cream-actions { display:flex; min-width:0; justify-self:end; align-items:center; gap:10px; }
-.admin-pill { display:inline-flex; flex:none; align-items:center; height:32px; padding:0 12px; border:1px solid #E7DEF0; border-radius:999px; background:#F6F1FA; color:var(--ink2); font-size:12px; white-space:nowrap; }
-.theme-trigger { display:inline-flex; flex:none; align-items:center; gap:7px; height:40px; padding:0 13px; border:1px solid #E7DEF0; border-radius:12px; background:#F6F1FA; color:#7458C4; font:600 12px var(--ff); white-space:nowrap; cursor:pointer; transition:background var(--transition),border-color var(--transition); }
-.theme-trigger:hover { border-color:#7458C4; background:#F1ECFB; }
+.admin-pill { display:inline-flex; flex:none; align-items:center; gap:6px; height:32px; padding:0 12px; border:1px solid #E7DEF0; border-radius:999px; background:#F6F1FA; color:var(--ink2); font-size:12px; white-space:nowrap; }
+.admin-pill svg { color:#9b8fa3; }
+.theme-trigger { display:inline-flex; flex:none; align-items:center; gap:7px; height:40px; padding:0 13px; border:1px solid #e7def0; border-radius:12px; background:#f6f1fa; color:#7458c4; font:600 12px var(--ff); white-space:nowrap; cursor:pointer; transition:background var(--transition),border-color var(--transition); }
+.theme-trigger:hover { border-color:#d8cce6; background:#f1ecfb; }
+.cream-reload { display:inline-flex; flex:none; align-items:center; gap:7px; height:40px; padding:0 16px; border:1px solid #d8cce6; border-radius:12px; background:#fffcfA; color:var(--ink2); font:400 13px var(--ff); white-space:nowrap; cursor:pointer; transition:border-color var(--transition),background var(--transition); }
+.cream-reload:hover { border-color:#c9b8ec; background:#f6f1fa; color:#5b46a8; }
 .cream-mobile-brand { flex-direction:row; align-items:center; gap:10px; }
 .cream-mobile-brand .brand-copy>span { font-size:11px; }
 .mobile-head-actions { display:flex; align-items:center; gap:8px; }
 .mobile-icon-btn { display:inline-flex; align-items:center; justify-content:center; width:42px; height:42px; padding:0; border:1px solid var(--bd); border-radius:12px; background:var(--thead); color:var(--ac); cursor:pointer; }
+.mobile-header.cream-mobile-header { display:flex; height:auto; flex-direction:column; align-items:stretch; gap:0; padding:0; border-bottom:1px solid #E7DEF0; background:rgba(255,252,250,.94); -webkit-backdrop-filter:blur(14px); backdrop-filter:blur(14px); }
+.cream-mobile-top { display:flex; align-items:center; justify-content:space-between; gap:10px; min-height:58px; padding:0 16px; }
+.cream-mobile-brand .brand-tile.small { width:32px; height:32px; border-radius:10px; }
+.cream-mobile-brand .brand-copy .brand { font-size:17px; line-height:1.1; }
+.cream-mobile-brand .brand-copy>span { font-size:9.5px; }
+.cream-mobile-top .mobile-icon-btn { width:34px; height:34px; border:0; border-radius:10px; background:#EEE7F6; box-shadow:none; }
+.cream-mobile-tabs { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:2px; padding:0 10px 10px; }
+.cream-mobile-tab { display:flex; min-width:0; height:44px; flex-direction:column; align-items:center; justify-content:center; gap:2px; padding:2px; border:0; border-radius:12px; background:transparent; color:var(--ink2); font:500 10px/1.2 var(--ff); white-space:nowrap; cursor:pointer; }
+.cream-mobile-tab span { overflow:hidden; max-width:100%; text-overflow:ellipsis; }
+.cream-mobile-tab svg { color:#6b5e75; }
+.cream-mobile-tab.active { background:#F1ECFB; color:#7458C4; font-weight:600; box-shadow:inset 0 0 0 1px #fff; }
+.cream-mobile-tab.active svg { color:#7458C4; }
 .boot-splash { display:flex; min-height:100vh; flex-direction:column; align-items:center; justify-content:center; gap:10px; background:var(--canvas); color:var(--ink3); font-size:13px; }
 .boot-splash b { color:var(--ink); font-family:var(--fb,Manrope,sans-serif); font-size:22px; }
 .boot-logo { display:inline-flex; align-items:center; justify-content:center; width:52px; height:52px; margin-bottom:2px; border:1px solid var(--bd); border-radius:16px; background:var(--surface); color:var(--ac); }
@@ -247,7 +273,9 @@ function openThemeFromMenu() {
 }
 @media (max-width:900px),(max-height:520px) {
   .cream-header { display:none; }
+  .shell.cream.mobile { grid-template-rows:auto minmax(0,1fr); }
   .shell.cream .content { padding:16px; max-width:none; }
+  .shell.cream .mobile-menu { top:116px; }
   .mobile-menu { top:80px; }
 }
 </style>

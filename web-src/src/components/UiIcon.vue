@@ -3,7 +3,7 @@ import { computed } from "vue";
 import {
   ArrowDown, ArrowUp, ArrowUpDown, BookOpen, Braces, Check, ChevronDown, ChevronUp,
   ChevronRight, CircleAlert, CircleCheck, Code, CodeXml, Compass, Copy, Download, Eye, EyeOff,
-  Info, KeyRound, List, ListChecks, ListTree, LoaderCircle, Lock, Menu, MoreHorizontal,
+  Info, KeyRound, List, ListChecks, ListTree, LoaderCircle, Lock, Menu, Minus, MoreHorizontal,
   Palette, Pencil, Pickaxe, Plus, RefreshCw, RotateCw, Search, Server, ShieldCheck,
   SlidersHorizontal, Trash2, TriangleAlert, Upload, User, Users, X,
 } from "@lucide/vue";
@@ -18,8 +18,8 @@ const MAP: Record<string, unknown> = {
   info: Info, key: KeyRound, "key-round": KeyRound, list: List,
   "list-checks": ListChecks, "list-tree": ListTree, lock: Lock,
   "lock-keyhole": Lock, "more-horizontal": MoreHorizontal, ellipsis: MoreHorizontal,
-  plus: Plus, refresh: RefreshCw, "refresh-cw": RefreshCw, "rotate-cw": RotateCw,
-  search: Search, server: Server, sliders: SlidersHorizontal,
+  plus: Plus, minus: Minus, refresh: RefreshCw, "refresh-cw": RefreshCw, "rotate-cw": RotateCw,
+  search: Search, server: Server, sliders: SlidersHorizontal, slider: SlidersHorizontal,
   "sliders-horizontal": SlidersHorizontal, trash: Trash2, "trash-2": Trash2,
   alert: TriangleAlert, "triangle-alert": TriangleAlert, "circle-alert": CircleAlert,
   "circle-check": CircleCheck, "check-circle": CircleCheck, "alert-circle": CircleAlert, "loader-circle": LoaderCircle,

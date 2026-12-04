@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, useId, watch } from "vue";
 import UiIcon from "./UiIcon.vue";
+import { S } from "../store";
 import { useAnchoredPopup } from "./useAnchoredPopup";
 
 interface Option { value: string; label: string; description?: string; sub?: string; disabled?: boolean }
@@ -24,7 +25,9 @@ const anchor = ref<HTMLElement | null>(null);
 const trigger = ref<HTMLButtonElement | null>(null);
 const popup = ref<HTMLElement | null>(null);
 const selected = computed(() => props.options.find((option) => option.value === props.modelValue));
-const { popupStyle, popupTarget } = useAnchoredPopup(open, anchor, popup);
+const isCream = computed(() => S.skin === "cream");
+/* 奶油主题的卡片里选择器常比选项文案窄，弹出层单独保底 280px，避免文字被挤成竖排。 */
+const { popupStyle, popupTarget } = useAnchoredPopup(open, anchor, popup, S.skin === "cream" ? { minWidth: 280 } : {});
 const activeId = computed(() => open.value && active.value >= 0 ? `${listId}-${active.value}` : undefined);
 
 function scrollToActive() {
@@ -93,7 +96,7 @@ watch(() => props.options, () => {
       <span class="select-icon"><UiIcon :name="open ? 'chevron-up' : 'chevron-down'" :size="16" /></span>
     </button>
     <Teleport :to="popupTarget">
-      <div v-if="open" ref="popup" class="select-menu" :style="popupStyle" :id="listId" role="listbox" :aria-label="ariaLabel">
+      <div v-if="open" ref="popup" class="select-menu" :class="{ 'is-cream': isCream }" :style="popupStyle" :id="listId" role="listbox" :aria-label="ariaLabel">
         <button v-for="(option, index) in options" :id="`${listId}-${index}`" :key="option.value" type="button" role="option"
           tabindex="-1" class="select-option" :class="{ selected: option.value === modelValue, active: index === active }"
           :aria-selected="option.value === modelValue" :disabled="option.disabled" :data-active="index === active"
@@ -130,6 +133,11 @@ watch(() => props.options, () => {
 .select-option.selected { background: var(--ac-soft); color: var(--ac); font-weight: 500; }
 .select-option:disabled { color: var(--ink4); cursor: not-allowed; }
 .select-empty { padding: 12px; font-size: 12px; color: var(--ink3); }
+/* 奶油主题：弹出层保底宽度，选项文字一律单行省略，长别名不会挤成竖排。 */
+.select-menu.is-cream { min-width: min(280px, calc(100vw - 24px)); }
+.select-menu.is-cream .option-label,
+.select-menu.is-cream .option-sub,
+.select-menu.is-cream .option-description { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 @media (max-width: 900px), (max-height: 520px) {
   .select-trigger, .select-option { min-height: 44px; }
 }

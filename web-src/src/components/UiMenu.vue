@@ -11,7 +11,7 @@ const props = withDefaults(defineProps<{
   icon?: string;
   align?: "start" | "end";
   disabled?: boolean;
-}>(), { icon: "more-horizontal", align: "end", disabled: false });
+}>(), { icon: "ellipsis", align: "end", disabled: false });
 const emit = defineEmits<{ (e: "select", value: string): void }>();
 const menuId = `menu-${useId()}`;
 const open = ref(false);

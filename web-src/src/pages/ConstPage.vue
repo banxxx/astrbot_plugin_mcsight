@@ -11,6 +11,14 @@ const isMobile = useIsMobile();
 onMounted(() => { void loadConstants().catch(fail); });
 
 const GROUP_ORDER = ["模组连接", "服务器与命令", "绑定与权限", "采样与快照", "名单输出", "状态卡片与出图", "其他"];
+const GROUP_HINTS: Record<string, string> = {
+  模组连接: "HTTP 请求、探测与统计控制",
+  服务器与命令: "防抖、令牌、控制台与数据库",
+  绑定与权限: "抢码窗口、绑定码有效期与同步",
+  采样与快照: "玩家数据采样与数据保留",
+  名单输出: "绑定检测与昵称检测出图",
+  状态卡片与出图: "状态图片排版",
+};
 function groupOf(row: ConstRow): string {
   const source = row.source.replaceAll("\\", "/");
   const base = (source.split("/").pop() || "").split(":")[0];
@@ -36,9 +44,9 @@ function displayValue(row: ConstRow): string {
   <div class="page ref-page">
     <section class="page-heading">
       <div><h1>代码常量</h1><p>查看插件的固定限制、时间参数和来源位置。</p></div>
-      <UiBadge tone="neutral">只读</UiBadge>
+      <UiBadge tone="neutral"><UiIcon v-if="S.skin === 'cream'" name="shield-check" :size="13" />只读</UiBadge>
     </section>
-    <UiNotice>这些参数写在源码中。需要调整时，应修改对应代码并更新插件。</UiNotice>
+    <UiNotice :tone="S.skin === 'cream' ? 'ok' : 'info'">这些参数写在源码中。需要调整时，应修改对应代码并更新插件。</UiNotice>
 
     <template v-if="isMobile">
       <section v-for="group in groups" :key="group.title" class="ref-mobile-card">
@@ -56,7 +64,7 @@ function displayValue(row: ConstRow): string {
     <section v-else class="ref-table ref-constants" role="table" aria-label="代码常量">
       <div class="ref-grid ref-table-head" role="row"><span role="columnheader">含义</span><span role="columnheader">常量名称</span><span role="columnheader">数值 / 单位</span><span role="columnheader">源码位置</span></div>
       <div v-for="group in groups" :key="group.title" role="rowgroup">
-        <div class="ref-group" role="row"><div class="ref-group-content" role="cell" aria-colspan="4"><h2>{{ group.title }}</h2></div></div>
+        <div class="ref-group" role="row"><div class="ref-group-content" role="cell" aria-colspan="4"><h2>{{ group.title }}</h2><span v-if="S.skin === 'cream'" class="ref-group-count">{{ group.rows.length }} 项</span><span v-if="S.skin === 'cream' && GROUP_HINTS[group.title]" class="ref-group-hint">{{ GROUP_HINTS[group.title] }}</span></div></div>
         <div v-for="(row, index) in group.rows" :key="row.source + row.name + index" class="ref-grid ref-table-row" role="row">
           <span class="ref-label" role="cell">{{ row.title }}</span>
           <code class="ref-constant" role="cell">{{ row.name }}</code>

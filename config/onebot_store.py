@@ -19,7 +19,7 @@ import time
 from uuid import uuid4
 
 DB_FILE_NAME = "config.sqlite3"
-DB_SCHEMA_VERSION = 1
+DB_SCHEMA_VERSION = 2
 DB_TIMEOUT = 5.0
 BACKUP_FORMAT = "mcsight.onebot.backup"
 BACKUP_FORMAT_VERSION = 1
@@ -54,6 +54,7 @@ class OneBotStore:
             scope_id TEXT NOT NULL,
             enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
             alias TEXT NOT NULL,
+            weight INTEGER NOT NULL DEFAULT 0 CHECK (typeof(weight) = 'integer' AND weight BETWEEN 0 AND 999),
             policy_json TEXT NOT NULL,
             nickname_ignore_json TEXT NOT NULL,
             PRIMARY KEY (scope_kind, scope_id)
@@ -198,8 +199,24 @@ class OneBotStore:
         except (sqlite3.Error, KeyError, TypeError, ValueError):
             raise OneBotError(
                 "OneBot 配置缺损或无法读取；请恢复 config.sqlite3 后重试。") from None
-        if rows.get("schema_version") != str(DB_SCHEMA_VERSION) or revision < 0:
+        if rows.get("schema_version") not in ("1", str(DB_SCHEMA_VERSION)) or revision < 0:
             raise OneBotError("OneBot 配置数据库版本不匹配，已暂停使用。")
+        if rows["schema_version"] == "1":
+            # 只在正式运行时升级旧库；原群保持默认权重及原有顺序。
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                version = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
+                if version == "1":
+                    conn.execute("ALTER TABLE groups ADD COLUMN weight INTEGER NOT NULL DEFAULT 0 "
+                                 "CHECK (typeof(weight) = 'integer' AND weight BETWEEN 0 AND 999)")
+                    conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'",
+                                 (str(DB_SCHEMA_VERSION),))
+                elif version != str(DB_SCHEMA_VERSION):
+                    raise OneBotError("OneBot 配置数据库版本不匹配，已暂停使用。")
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
 
     def _create_db(self, documents):
         try:
@@ -285,6 +302,7 @@ class OneBotStore:
             "scope_id": scope_id,
             "enabled": True,
             "alias": "",
+            "weight": 0,
             "policy": {},
             "nickname_ignore": [],
             "servers": [],
@@ -299,7 +317,7 @@ class OneBotStore:
 
     def _read_group(self, conn, kind, scope_id, *, include_tokens=True):
         row = conn.execute(
-            "SELECT enabled, alias, policy_json, nickname_ignore_json "
+            "SELECT enabled, alias, policy_json, nickname_ignore_json, weight "
             "FROM groups WHERE scope_kind = ? AND scope_id = ?",
             (kind, scope_id)).fetchone()
         if row is None:
@@ -344,6 +362,7 @@ class OneBotStore:
             "scope_id": scope_id,
             "enabled": bool(row[0]),
             "alias": row[1],
+            "weight": row[4],
             "policy": policy,
             "nickname_ignore": ignore,
             "servers": servers,
@@ -353,25 +372,28 @@ class OneBotStore:
         kind, scope_id = _scope(document.get("scope_kind"), document.get("scope_id"))
         enabled = document.get("enabled", True)
         alias = document.get("alias", "")
+        weight = document.get("weight", 0)
         policy = document.get("policy", {})
         ignore = document.get("nickname_ignore", [])
         servers = document.get("servers", [])
         if type(enabled) is not bool:
             raise OneBotError("OneBot 群启用状态无效。")
+        if type(weight) is not int or not 0 <= weight <= 999:
+            raise OneBotError("群权重必须是 0–999 的整数。")
         if not isinstance(alias, str) or not isinstance(policy, dict) or not isinstance(ignore, list):
             raise OneBotError("OneBot 群配置格式无效。")
         if not isinstance(servers, list):
             raise OneBotError("OneBot 服务器列表格式无效。")
         conn.execute(
             "INSERT INTO groups(scope_kind, scope_id, enabled, alias, policy_json, "
-            "nickname_ignore_json) VALUES(?, ?, ?, ?, ?, ?) "
+            "nickname_ignore_json, weight) VALUES(?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(scope_kind, scope_id) DO UPDATE SET "
-            "enabled = excluded.enabled, alias = excluded.alias, "
+            "enabled = excluded.enabled, alias = excluded.alias, weight = excluded.weight, "
             "policy_json = excluded.policy_json, "
             "nickname_ignore_json = excluded.nickname_ignore_json",
             (kind, scope_id, int(enabled), alias,
              json.dumps(policy, ensure_ascii=False, separators=(",", ":")),
-             json.dumps(ignore, ensure_ascii=False, separators=(",", ":"))))
+             json.dumps(ignore, ensure_ascii=False, separators=(",", ":")), weight))
         conn.execute("DELETE FROM servers WHERE scope_kind = ? AND scope_id = ?",
                      (kind, scope_id))
         names = set()
@@ -455,12 +477,12 @@ class OneBotStore:
                 " AND s.scope_id = g.scope_id AND s.api_port IS NOT NULL), "
                 "(SELECT COUNT(*) FROM servers s JOIN server_tokens t "
                 " ON t.server_id = s.server_id WHERE s.scope_kind = g.scope_kind "
-                " AND s.scope_id = g.scope_id) "
+                " AND s.scope_id = g.scope_id), g.weight "
                 "FROM groups g WHERE g.scope_kind = ? ORDER BY g.scope_id",
                 (kind,)).fetchall()
         return [
             {"gid": row[0], "alias": row[1], "server_count": row[2],
-             "mod_count": row[3], "token_count": row[4]}
+             "mod_count": row[3], "token_count": row[4], "weight": row[5]}
             for row in rows
         ]
 

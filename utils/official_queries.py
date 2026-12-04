@@ -4,11 +4,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import math
 import re
+import socket
 import time
 
 from .official_core import OfficialError, PLAYER_RE
 from .leaderboard_doc import build_doc
 from .stats_schema import CATEGORIES
+from .motd import REMARK_SRC_MOTD, effective_remark, motd_runs, remark_runs_of, remark_src_of, status_motd
 
 
 READ_PATH = re.compile(r"^/api/(?:status|tps|stats/all|stats/[A-Za-z0-9_]{1,16})$")
@@ -100,14 +102,35 @@ async def read_mod(server, token, endpoint):
         raise OfficialError("模组未响应或响应异常，请稍后重试。") from None
 
 
+def mcstatus_address(server):
+    """还原官方服务器的游戏地址，让默认端口保留 SRV 自动发现。
+
+    现有配置把省略端口和显式 25565 都存成 25565，编辑页也将其显示为裸主机。
+    因此统一按自动端口处理；非默认端口继续精确连接，不修改配置结构。
+    """
+    host, port = server["host"], server["game_port"]
+    return host if port == 25565 else f"{host}:{port}"
+
+
 async def read_mcstatus(server):
+    from dns.exception import DNSException, Timeout as DNSTimeout
     from mcstatus import JavaServer
     try:
-        target = await JavaServer.async_lookup(f"{server['host']}:{server['game_port']}", timeout=4)
+        target = await JavaServer.async_lookup(mcstatus_address(server), timeout=4)
         result = await target.async_status()
+        motd, runs = status_motd(result)
         return {"online_players": result.players.online, "max_players": result.players.max,
                 "version": result.version.name, "latency": result.latency,
+                "motd": motd, "motd_runs": runs,
                 "players": [{"name": p.name} for p in (result.players.sample or [])], "sample_only": True}
+    except (asyncio.TimeoutError, DNSTimeout):
+        raise OfficialError("服务器状态查询超时，请检查服务器连通性及游戏端口。") from None
+    except (socket.gaierror, DNSException):
+        raise OfficialError("服务器域名解析失败，请检查域名及机器人所在主机的 DNS。") from None
+    except ConnectionRefusedError:
+        raise OfficialError("服务器拒绝连接，请检查游戏端口及服务是否启动。") from None
+    except (ConnectionResetError, BrokenPipeError):
+        raise OfficialError("服务器中断了状态查询连接，请稍后重试。") from None
     except Exception:
         raise OfficialError("服务器状态查询暂不可用。") from None
 
@@ -257,6 +280,20 @@ class QueryService:
             except OfficialError:
                 data = await self.status(server)
                 source = "mcstatus（玩家名单为采样）"
+            motd, runs = motd_runs(data.get("motd"))
+            if motd and data.get("motd_runs"):
+                runs = data["motd_runs"]
+            if not motd and source == "模组" and remark_src_of(server) == REMARK_SRC_MOTD:
+                # 旧模组缺少 motd 字段时仅用 SLP 补备注，保留模组的完整在线数据。
+                try:
+                    slp = await self.status(server)
+                    motd, runs = motd_runs(slp.get("motd"))
+                    runs = slp.get("motd_runs") or runs
+                except OfficialError:
+                    pass
+            remark_entry = dict(server)
+            if motd:
+                remark_entry.update(remark_motd=motd, remark_motd_runs=runs)
             # 与 OneBot 的 /在线 卡片同构，交给共享的 draw_status_pages 绘图
             card = {
                 "name": name,
@@ -264,7 +301,11 @@ class QueryService:
                 "max": int(number(data.get("max_players"))),
                 "version": clean(data.get("version", "未知"), 60),
                 "latency": number(data["latency"]) if "latency" in data else None,
-                "remark": server.get("remark") or "",
+                "remark": effective_remark(remark_entry),
+                "remark_runs": remark_runs_of(remark_entry),
+                "server_id": server.get("server_id"),
+                "motd": motd,
+                "motd_runs": runs,
                 "last_activity_time": number(data.get("last_activity_time")),
                 "players": [{"name": clean(p.get("name"), 32), "uuid": p.get("uuid"),
                              "is_premium": p.get("is_premium", True)}

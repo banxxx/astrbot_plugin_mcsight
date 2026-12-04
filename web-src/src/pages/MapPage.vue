@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import UiBadge from "../components/UiBadge.vue";
+import UiIcon from "../components/UiIcon.vue";
 import UiNotice from "../components/UiNotice.vue";
+import { S } from "../store";
 import { useIsMobile } from "../lib/useMediaQuery";
 
 const isMobile = useIsMobile();
@@ -48,7 +50,7 @@ const total = GROUPS.reduce((count, group) => count + group.rows.length, 0);
   <div class="page ref-page">
     <section class="page-heading">
       <div><h1>命令对照</h1><p>查找页面操作对应的 QQ 命令。</p></div>
-      <UiBadge tone="neutral">只读参考</UiBadge>
+      <UiBadge tone="neutral"><UiIcon v-if="S.skin === 'cream'" name="lock" :size="13" />只读参考</UiBadge>
     </section>
     <UiNotice>标记“仅页面支持”的操作没有对应 QQ 命令。下方按页面区域整理。</UiNotice>
 
@@ -68,7 +70,7 @@ const total = GROUPS.reduce((count, group) => count + group.rows.length, 0);
     <section v-else class="ref-table ref-map" role="table" aria-label="页面操作与命令对照">
       <div class="ref-grid ref-table-head" role="row"><span role="columnheader">页面操作</span><span role="columnheader">对应 QQ 命令</span><span role="columnheader">使用说明</span></div>
       <div v-for="group in GROUPS" :key="group.title" role="rowgroup">
-        <div class="ref-group" role="row"><div class="ref-group-content" role="cell" aria-colspan="3"><h2>{{ group.title }}</h2><span>{{ group.rows.length }} 项</span></div></div>
+        <div class="ref-group" role="row"><div class="ref-group-content" role="cell" aria-colspan="3"><h2>{{ group.title }}</h2><span class="ref-group-count">{{ group.rows.length }} 项</span></div></div>
         <div v-for="row in group.rows" :key="row.label" class="ref-grid ref-table-row" role="row">
           <span class="ref-label" role="cell">{{ row.label }}</span>
           <div role="cell"><UiBadge v-if="row.cmd === null" tone="neutral">仅页面支持</UiBadge><span v-else class="ref-command" :class="{ 'ref-muted': row.cmd === '只读查看' }">{{ row.cmd }}</span></div>

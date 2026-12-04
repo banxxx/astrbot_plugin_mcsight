@@ -29,3 +29,8 @@ export function clipAlias(value: string, limit = 16): string {
 export function clipDigits(value: string, limit = 20): string {
   return (value ?? "").replace(/[^0-9]/g, "").slice(0, limit);
 }
+
+/** 复制后稳定排序；旧数据没有权重时按 0 处理，不改变同权重群的原有顺序。 */
+export function sortGroupsByWeight<T extends { weight?: number }>(groups: readonly T[]): T[] {
+  return [...groups].sort((a, b) => (a.weight ?? 0) - (b.weight ?? 0));
+}

@@ -39,7 +39,7 @@
 |---|---|---|
 | activation | platform、instance_id、environment_id、config_revision | 整组原子保存，不允许一次仅改半组后重载 |
 | 官方环境 | environment_id、公开应用引用、实例关联 | 不要求助手读取AppSecret；应用改变不得自动复用旧环境 |
-| 官方群配置 | config_id、environment_id、group_openid、alias、display_group、servers、policy、revision | config_id为安全随机内部键 |
+| 官方群配置 | config_id、environment_id、group_openid、alias、weight、display_group、servers、policy、revision | config_id为安全随机内部键；weight 为 0–999 整数，默认 0 |
 | 服务器条目 | server_id、name、host、game_port/api_port、绑定目标信息、已有凭据引用 | 同名/同地址不自动合并 |
 | 官方名单 | 环境级超管、群级管理员/黑名单/昵称忽略项、环境库 `environment_access` 补充名单 | 范围显式；不沿用旧数字QQ身份；群内 @成员 只写补充名单，不改 OneBot 公共名单；openid 按群匹配，换群需重加 |
 
@@ -55,6 +55,8 @@
 - 指针不存在或配置损坏不能创建空文件覆盖原归属。
 - 旧数据只留作停用备份，不双写两个活动来源。
 - 首期改变活动实例要求维护窗口完整停启；不实现群消息热切换。
+
+权重仅控制 WebUI「当前群」选择器的升序排列，同权重保留原顺序；不影响权限、业务优先级或当前选中群。「编辑群信息」只通过加减按钮调整，保存与别名等字段同事务提交。官方与 OneBot 配置库 v1 → v2 在首次打开时以事务补充 weight 列，旧群和旧备份缺失字段时默认 0；备份导出保留权重。
 
 ### 2.3 首次登记
 

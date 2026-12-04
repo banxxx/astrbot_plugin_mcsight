@@ -42,6 +42,7 @@ const modalSub = computed(() => clearTokenConfirm.value
     ? `当前群 ${props.groupLabel} / ${props.server?.name ?? ""}`
     : `当前群 ${props.groupLabel} / 保存后立即更新本群列表`);
 const sourceError = ref("");
+const sourceSaving = ref(false);
 const syncing = ref(false);
 const motdPreview = reactive({ loading: false, text: "", error: "", runs: [] as RemarkRun[] });
 const editMotd = ref(props.server?.remark_motd ?? "");
@@ -57,6 +58,14 @@ const form = reactive({
   remark_src: (props.server?.remark_src ?? "manual") as "manual" | "motd",
   token: "",
 });
+const motdTargetChanged = computed(() => {
+  const server = props.server;
+  if (!server) return false;
+  const target = parseHost();
+  return !target || target.host !== server.host || target.gamePort !== server.game_port
+    || (form.api_port.trim() || "") !== String(server.api_port ?? "");
+});
+const showingMotdPreview = computed(() => !isEdit.value || motdTargetChanged.value);
 const errors = reactive<Record<string, string>>({});
 const copiedId = ref(false);
 let copiedTimer: number | undefined;
@@ -83,7 +92,6 @@ watch(() => props.server, (server) => {
 
 /* 地址/端口一改，之前取到的 MOTD 就作废：别让提交时把旧地址的值写进新服务器。 */
 watch(() => [form.host, form.api_port], () => {
-  if (isEdit.value) return;
   previewSeq += 1;
   motdPreview.text = "";
   motdPreview.error = "";
@@ -122,7 +130,7 @@ function validate(): boolean {
 }
 
 function submit() {
-  if (!validate()) return;
+  if (sourceSaving.value || syncing.value || props.saving || !validate()) return;
   const target = parseHost()!;
   emit("save", {
     server_id: props.server?.server_id ?? "",
@@ -142,18 +150,18 @@ function clearToken() {
 }
 
 /* 真正取到 MOTD 时才用主题色突出；提示语、获取中、失败原因仍走灰阶。 */
-const hasMotdValue = computed(() => isEdit.value
-  ? !!editMotd.value
-  : !motdPreview.loading && !motdPreview.error && !!motdPreview.text);
+const hasMotdValue = computed(() => !syncing.value && !motdPreview.loading && !motdPreview.error
+  && !!(showingMotdPreview.value ? motdPreview.text : editMotd.value));
 
 function motdTimeText(): string {
-  if (!isEdit.value) {
+  if (showingMotdPreview.value) {
     if (motdPreview.loading) return "正在获取…";
     if (motdPreview.error) return "获取失败";
-    if (motdPreview.text) return "已获取，添加时写入缓存";
+    if (motdPreview.text) return "已获取，保存后刷新缓存";
     return "填好地址后可先获取";
   }
   if (syncing.value) return "正在同步…";
+  if (motdPreview.error) return "同步失败";
   const at = Number(editMotdAt.value || 0);
   if (!at) return "还没采到过值";
   const d = new Date(at * 1000);
@@ -162,11 +170,12 @@ function motdTimeText(): string {
 }
 
 function motdValueText(): string {
-  if (!isEdit.value) {
+  if (showingMotdPreview.value) {
     if (motdPreview.loading) return "正在向服务器查询 MOTD…";
     if (motdPreview.error) return `获取失败：${motdPreview.error}`;
     return motdPreview.text || "填好主机地址后点「获取 MOTD」，或提交后自动采集";
   }
+  if (syncing.value) return "正在向服务器查询 MOTD…";
   if (motdPreview.error) return `同步失败：${motdPreview.error}`;
   return editMotd.value || "还没有值：点「立即同步」";
 }
@@ -206,7 +215,7 @@ async function fetchMotdPreview() {
 
 /* 开关已经打开、地址也填完了：失焦就自动取一次，不用再特意点按钮。 */
 function maybeFetchMotdOnBlur() {
-  if (isEdit.value || form.remark_src !== "motd") return;
+  if (!showingMotdPreview.value || form.remark_src !== "motd") return;
   if (!form.host.trim() || motdPreview.text || motdPreview.loading) return;
   void fetchMotdPreview();
 }
@@ -214,6 +223,10 @@ function maybeFetchMotdOnBlur() {
 async function syncRemarkMotd() {
   const server = props.server;
   if (!server || syncing.value || !props.configId) return;
+  if (motdTargetChanged.value) {
+    await fetchMotdPreview();
+    return;
+  }
   syncing.value = true;
   motdPreview.error = "";
   try {
@@ -234,6 +247,7 @@ async function syncRemarkMotd() {
 }
 
 async function setRemarkSrc(value: boolean) {
+  if (sourceSaving.value || syncing.value || props.saving) return;
   const next = value ? "motd" : "manual";
   const previous = form.remark_src;
   form.remark_src = next;
@@ -242,14 +256,17 @@ async function setRemarkSrc(value: boolean) {
   if (isEdit.value) {
     const server = props.server;
     if (!server || !props.configId) return;
+    sourceSaving.value = true;
     try {
       const state = await api.officialRemarkSrc(props.environment, props.configId,
         props.revision, server.server_id, next);
       emit("state", state);
-      if (next === "motd" && !editMotd.value) await syncRemarkMotd();
+      if (next === "motd") await syncRemarkMotd();
     } catch (e) {
       form.remark_src = previous;
       sourceError.value = e instanceof Error ? e.message : String(e);
+    } finally {
+      sourceSaving.value = false;
     }
   } else if (next === "motd" && form.host.trim() && !motdPreview.text && !motdPreview.loading) {
     void fetchMotdPreview();
@@ -305,16 +322,16 @@ async function setRemarkSrc(value: boolean) {
             <label class="field-label">使用服务端 MOTD</label>
             <p class="field-help">开启后，在线卡片使用服务端介绍作为备注。</p>
           </div>
-          <UiSwitch :on="form.remark_src === 'motd'" aria-label="使用服务端 MOTD"
+          <UiSwitch :on="form.remark_src === 'motd'" :disabled="sourceSaving || syncing || saving" aria-label="使用服务端 MOTD"
             @toggle="setRemarkSrc(form.remark_src !== 'motd')" />
         </div>
         <div class="motd-result">
           <div class="motd-copy">
             <p class="motd-value"
-              :class="{ muted: !hasMotdValue || form.remark_src !== 'motd', error: !!motdPreview.error }"><RemarkText :runs="!isEdit && !motdPreview.loading && !motdPreview.error && motdPreview.text ? motdPreview.runs : null" :fallback="motdValueText()" /></p>
+              :class="{ muted: !hasMotdValue || form.remark_src !== 'motd', error: !!motdPreview.error }"><RemarkText :runs="showingMotdPreview && hasMotdValue ? motdPreview.runs : null" :fallback="motdValueText()" /></p>
             <p class="field-help">{{ motdTimeText() }}</p>
           </div>
-          <UiButton v-if="isEdit" :disabled="syncing || saving" @click="syncRemarkMotd">
+          <UiButton v-if="isEdit" :disabled="sourceSaving || syncing || motdPreview.loading || saving" @click="syncRemarkMotd">
             <UiIcon name="refresh" :size="16" :class="{ spinning: syncing }" />{{ syncing ? "同步中…" : "立即同步" }}
           </UiButton>
           <UiButton v-else :disabled="motdPreview.loading || !form.host.trim() || saving" @click="fetchMotdPreview">
@@ -352,7 +369,7 @@ async function setRemarkSrc(value: boolean) {
       </template>
       <template v-else>
         <UiButton @click="emit('close')">取消</UiButton>
-        <UiButton kind="pri" :disabled="saving" @click="submit">
+        <UiButton kind="pri" :disabled="saving || sourceSaving || syncing" @click="submit">
           <UiIcon name="check" :size="16" />{{ saving ? "保存中…" : isEdit ? "保存服务器" : "添加服务器" }}
         </UiButton>
       </template>

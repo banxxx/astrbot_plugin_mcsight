@@ -703,6 +703,11 @@ class OfficialRuntime:
                 self.environment(scope.environment_id, active=True)
                 token = self.store.runtime_token(scope.environment_id) if any(s["api_port"] is not None and not s["hidden"] for s in group["servers"]) else ""
                 query_group = dict(group, environment_id=scope.environment_id)
+                if command == "status":
+                    remarks = self.store.server_remarks(scope.environment_id,
+                        [server["server_id"] for server in group["servers"]])
+                    query_group["servers"] = [dict(server, **remarks.get(server["server_id"], {}))
+                                              for server in group["servers"]]
                 if command=="rank":
                     try:
                         games=await asyncio.to_thread(self.binding_commands.owned_games,scope,arguments)
@@ -713,6 +718,15 @@ class OfficialRuntime:
                 document = await asyncio.wait_for(self.queries.query(command, arguments, query_group, token), timeout=45)
                 title, lines = document
                 self.environment(scope.environment_id, active=True)
+                if command == "status" and isinstance(document, QueryDocument):
+                    for card in document.data:
+                        motd = card.pop("motd", "")
+                        runs = card.pop("motd_runs", [])
+                        server_id = card.pop("server_id", None)
+                        if motd and server_id:
+                            await asyncio.to_thread(self.store.save_server_remark,
+                                scope.environment_id, group["config_id"], server_id,
+                                group["revision"], remark_motd=motd, remark_motd_runs=runs)
                 text_pages = render_text_pages(title, lines)
                 pages = []
                 if self._supports_images(sender):

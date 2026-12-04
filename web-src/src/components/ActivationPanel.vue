@@ -9,6 +9,7 @@ import UiIcon from "./UiIcon.vue";
 import UiNotice from "./UiNotice.vue";
 import UiSelect from "./UiSelect.vue";
 
+const isCream = computed(() => S.skin === "cream");
 const form = reactive({ platform: "onebot" as ActivationPlatform, instance: "" });
 const baseline = ref("");
 const expectedRevision = ref(0);
@@ -100,6 +101,7 @@ async function save() {
 <template>
   <section class="activation-panel" aria-labelledby="activation-heading">
     <div class="activation-heading">
+      <span v-if="isCream" class="activation-cream-icon"><UiIcon name="user" :size="21" /></span>
       <div><h2 id="activation-heading">生效机器人</h2><p>本插件一次只处理一个具体机器人实例</p></div>
       <UiBadge :tone="S.activation?.state === 'active' ? 'ok' : 'neutral'">{{ labels[S.activation?.state ?? 'unavailable'] ?? '暂不可用' }}</UiBadge>
     </div>

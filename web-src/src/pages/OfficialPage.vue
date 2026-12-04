@@ -11,10 +11,11 @@ import UiModal from "../components/UiModal.vue";
 import UiNotice from "../components/UiNotice.vue";
 import UiSelect from "../components/UiSelect.vue";
 import UiSwitch from "../components/UiSwitch.vue";
+import GroupWeightControl from "../components/GroupWeightControl.vue";
 import OfficialServerModal from "../components/OfficialServerModal.vue";
 import RemarkText from "../components/RemarkText.vue";
 import { copyText } from "../lib/clipboard";
-import { aliasUnits, clipAlias, clipDigits } from "../lib/groupFields";
+import { aliasUnits, clipAlias, clipDigits, sortGroupsByWeight } from "../lib/groupFields";
 import { useIsMobile } from "../lib/useMediaQuery";
 
 const props = defineProps<{ embedded?: boolean }>();
@@ -30,6 +31,7 @@ const error = ref("");
 const bindTemplateValue = ref("");
 const metaAlias = ref("");
 const metaDisplay = ref("");
+const metaWeight = ref(0);
 const metaAliasInput = computed({
   get: () => metaAlias.value,
   set: value => { metaAlias.value = clipAlias(value); },
@@ -87,12 +89,15 @@ const environmentEntry = computed(() => {
   return officialEnvironments.value[0] ?? null;
 });
 const environment = computed(() => environmentEntry.value?.environment_id ?? "");
-const groupOptions = computed(() => (state.value?.groups ?? []).map(g => ({
-  value: g.config_id,
-  label: g.display_group || g.alias || g.group_openid,
-  sub: g.alias,
-  description: `${g.servers.length} 台服务器`,
-})));
+const groupOptions = computed(() => sortGroupsByWeight(state.value?.groups ?? []).map(g => {
+  const label = g.display_group || g.alias || g.group_openid;
+  return {
+    value: g.config_id,
+    label: isCream.value && g.alias.trim() ? `${g.alias.trim()} · ${label}` : label,
+    sub: isCream.value ? undefined : g.alias,
+    description: `${g.servers.length} 台服务器`,
+  };
+}));
 const group = computed<OfficialGroup | null>(() =>
   state.value?.groups.find(g => g.config_id === groupId.value) ?? null);
 const servers = computed(() => group.value?.servers ?? []);
@@ -111,12 +116,17 @@ function serverAddress(server: OfficialServer): string {
 function modState(server: OfficialServer): ModState | undefined {
   return modStates.value[server.server_id];
 }
+/* 连续失败被熔断跳过的倒计时只在手动刷新的提示里说，卡片和悬停用简短说法。 */
+function quietReason(reason?: string): string {
+  const text = (reason || "").trim();
+  return text.includes("已暂时跳过") ? "" : text;
+}
 function modBadge(server: OfficialServer): { tone: "port" | "off" | "ok" | "warn"; text: string; title: string } {
   if (server.api_port === null) return { tone: "port", text: "未配端口", title: "没写 api_port：该服按未安装模组处理" };
   const st = modState(server);
   if (!st) return { tone: "off", text: modStateLoading.value ? "读取中…" : "未读取", title: modTitle(server) };
-  if (!st.reachable) return { tone: "warn", text: "连接失败", title: st.reason || "连不上该服的模组 API" };
-  if (st.enabled === null) return { tone: "warn", text: "旧版不支持", title: st.reason || "模组版本没有登录开关字段" };
+  if (!st.reachable) return { tone: "warn", text: "连接失败", title: quietReason(st.reason) };
+  if (st.enabled === null) return { tone: "warn", text: "旧版不支持", title: quietReason(st.reason) };
   return { tone: "ok", text: "已连通", title: "模组 API 已连通" };
 }
 function modEnabled(server: OfficialServer): boolean | null {
@@ -136,7 +146,7 @@ function modTitle(server: OfficialServer): string {
   if (server.api_port === null) return "未配置模组 API 端口，该服视为未安装模组，开关不可用";
   const state = modState(server);
   if (!state) return modStateLoading.value ? "正在读取模组状态…" : "尚未读到该服状态，开关暂不可用";
-  if (state.enabled === null) return state.reason || "未连通，登录开关状态未知";
+  if (state.enabled === null) return quietReason(state.reason) || "未连通，登录开关状态未知";
   const stateText = state.enabled
     ? "已开启：未绑定玩家进服会被限制"
     : "已关闭：所有玩家不受限制，在线受限玩家已放开";
@@ -144,12 +154,14 @@ function modTitle(server: OfficialServer): string {
     ? `${stateText}；点击可在线切换，立即生效并写回模组配置`
     : `${stateText}；该服模组版本不支持在线修改，需更新模组后重启服务器`;
 }
+/* 状态标签已经说明「连接失败 / 旧版不支持 / 未配端口」，卡片上不再重复；
+   只有后端给了具体原因（超时、鉴权不一致等）时才补一行。 */
 function modNote(server: OfficialServer): string {
-  if (server.api_port === null) return "没写 api_port：该服按未安装模组处理";
+  if (server.api_port === null) return "";
   const st = modState(server);
-  if (!st) return modStateLoading.value ? "" : "尚未读到该服状态";
-  if (!st.reachable) return st.reason || "连不上该服的模组 API";
-  if (st.enabled === null) return st.reason || "模组版本没有登录开关字段";
+  if (!st) return "";
+  if (!st.reachable) return quietReason(st.reason);
+  if (st.enabled === null) return quietReason(st.reason);
   return "";
 }
 function modShort(server: OfficialServer): string {
@@ -628,7 +640,7 @@ function applyOfficialState(data: OfficialState) {
   }
   applyingOfficialState.value = false;
 }
-type GroupPatch = Partial<Pick<OfficialGroup, "alias" | "display_group" | "enabled" | "servers" | "policy" | "nickname_ignore">>;
+type GroupPatch = Partial<Pick<OfficialGroup, "alias" | "weight" | "display_group" | "enabled" | "servers" | "policy" | "nickname_ignore">>;
 async function saveGroup(patch: GroupPatch): Promise<boolean> {
   const current = group.value;
   if (!current || working.value) return false;
@@ -693,6 +705,7 @@ function openGroupMeta() {
   if (!current || working.value) return;
   metaAlias.value = clipAlias(current.alias);
   metaDisplay.value = clipDigits(current.display_group);
+  metaWeight.value = current.weight ?? 0;
   showGroupMeta.value = true;
 }
 async function saveGroupMeta() {
@@ -712,7 +725,7 @@ async function saveGroupMeta() {
     toast("群别名最多 8 个中文字符（或 16 个英文字符）。");
     return;
   }
-  if (await saveGroup({ alias, display_group: display })) {
+  if (await saveGroup({ alias, display_group: display, weight: metaWeight.value })) {
     showGroupMeta.value = false;
     toast("群信息已保存");
   }
@@ -773,7 +786,8 @@ async function saveServer(server: OfficialServer, tokenValue = "", remarkSrc: "m
         applyOfficialState(r);
       }
     }
-    if (remarkSrc === "motd" && !target.remark_motd) {
+    // 保存后按最终地址刷新，避免沿用编辑前的缓存。
+    if (remarkSrc === "motd") {
       const groupNow = group.value;
       if (groupNow) {
         try {
@@ -904,26 +918,59 @@ async function refreshModState(server: OfficialServer) {
     </header>
 
     <section class="srv-groupbar" aria-label="当前群配置">
-      <template v-if="!isMobile">
-        <UiIcon name="users" :size="18" /><span class="srv-group-label">当前群</span>
+      <template v-if="isCream && isMobile">
+        <div class="srv-cream-group-top">
+          <span class="srv-cream-group-icon"><UiIcon name="users" :size="24" /></span>
+          <span class="srv-cream-group-label">当前群</span>
+          <UiMenu :items="groupItems" @select="groupAction">
+            <template #trigger="{ attrs, toggle }">
+              <button v-bind="attrs" class="srv-cream-more" type="button" aria-label="更多群操作" @click="toggle"><UiIcon name="ellipsis" :size="18" /></button>
+            </template>
+          </UiMenu>
+        </div>
+        <div class="srv-group-picker">
+          <UiSelect :model-value="groupId" :options="groupOptions" :disabled="working || !groupOptions.length"
+            placeholder="尚无群配置" aria-label="选择群" @update:model-value="chooseGroup" />
+        </div>
+        <div class="srv-cream-group-foot">
+          <span class="srv-cream-instant"><UiIcon name="check" :size="14" />即时保存</span>
+          <button class="srv-cream-addgroup" type="button" :disabled="working || !environment || !state" @click="openAddGroup()"><UiIcon name="users" :size="14" />新增群</button>
+        </div>
       </template>
-      <div class="srv-group-picker">
-        <UiSelect :model-value="groupId" :options="groupOptions" :disabled="working || !groupOptions.length"
-          placeholder="尚无群配置" aria-label="选择群" @update:model-value="chooseGroup" />
-      </div>
-      <div class="srv-group-actions">
-        <UiButton v-if="!isMobile" kind="sec" :disabled="working || !environment || !state" @click="openAddGroup()">
-          <UiIcon name="plus" :size="16" />新增群
-        </UiButton>
-        <UiMenu :items="groupItems" :label="isMobile ? undefined : '更多群操作'" @select="groupAction" />
-      </div>
+      <template v-else>
+        <template v-if="isCream">
+          <UiIcon name="users" :size="24" />
+          <div class="srv-cream-group-copy">
+            <span class="srv-group-label">当前群</span>
+            <div class="srv-group-picker">
+              <UiSelect :model-value="groupId" :options="groupOptions" :disabled="working || !groupOptions.length"
+                placeholder="尚无群配置" aria-label="选择群" @update:model-value="chooseGroup" />
+            </div>
+          </div>
+        </template>
+        <template v-else>
+          <UiIcon name="users" :size="18" />
+          <span class="srv-group-label">当前群</span>
+          <div class="srv-group-picker">
+            <UiSelect :model-value="groupId" :options="groupOptions" :disabled="working || !groupOptions.length"
+              placeholder="尚无群配置" aria-label="选择群" @update:model-value="chooseGroup" />
+          </div>
+        </template>
+        <div class="srv-group-actions">
+          <span v-if="isCream" class="srv-cream-instant"><UiIcon name="check" :size="14" />即时保存</span>
+          <UiButton v-if="!isMobile" kind="sec" :disabled="working || !environment || !state" @click="openAddGroup()">
+            <UiIcon name="plus" :size="16" />新增群
+          </UiButton>
+          <UiMenu :items="groupItems" :label="isMobile || isCream ? undefined : '更多群操作'" @select="groupAction" />
+        </div>
+      </template>
     </section>
 
     <div v-if="isCream" class="srv-stats" aria-label="本群概况">
-      <div class="srv-stat"><span class="srv-stat-icon tone-lilac"><UiIcon name="users" :size="18" /></span><div><b>{{ groupOptions.length }}</b><span>已配置群</span></div></div>
-      <div class="srv-stat"><span class="srv-stat-icon tone-peach"><UiIcon name="server" :size="18" /></span><div><b>{{ servers.length }}<small> / 20</small></b><span>本群服务器</span></div></div>
-      <div class="srv-stat"><span class="srv-stat-icon tone-sage"><UiIcon name="sliders" :size="18" /></span><div><b>{{ modCount }}</b><span>模组端口</span></div></div>
-      <div class="srv-stat"><span class="srv-stat-icon tone-butter"><UiIcon name="key" :size="18" /></span><div><b>{{ tokenCount }}</b><span>命令 Token</span></div></div>
+      <div class="srv-stat"><span class="srv-stat-icon"><UiIcon name="users" :size="18" /></span><div><b>{{ groupOptions.length }}</b><span>个群配置</span></div></div>
+      <div class="srv-stat"><span class="srv-stat-icon"><UiIcon name="server" :size="18" /></span><div><b>{{ servers.length }}<small> / 20</small></b><span>台服务器</span></div></div>
+      <div class="srv-stat"><span class="srv-stat-icon"><UiIcon name="sliders" :size="18" /></span><div><b>{{ modCount }}</b><span>台已配模组</span></div></div>
+      <div class="srv-stat"><span class="srv-stat-icon"><UiIcon name="key" :size="18" /></span><div><b>{{ tokenCount }}</b><span>台已设 Token</span></div></div>
     </div>
     <div v-else-if="!isMobile" class="srv-summary" aria-label="本群概况">
       <span>已配置 {{ groupOptions.length }} 个群</span>
@@ -943,19 +990,42 @@ async function refreshModState(server: OfficialServer) {
 
     <section class="srv-list" :class="{ 'srv-list--mobile': isMobile, 'srv-list--cream': isCream && !isMobile }" aria-label="服务器列表">
       <div class="srv-list-toolbar">
-        <h2 v-if="!isMobile">服务器列表</h2><span v-else class="srv-mobile-count">{{ servers.length }} / 20 台服务器</span>
-        <div class="srv-toolbar-actions">
-          <template v-if="!isMobile">
-            <UiButton kind="sec" :disabled="!group || working" @click="showJson = true">
-              <UiIcon name="braces" :size="16" />查看 JSON
+        <template v-if="isCream">
+          <span class="srv-cream-toolbar-icon"><UiIcon name="server" :size="20" /></span>
+          <h2>服务器列表</h2>
+          <span class="srv-cream-count">{{ servers.length }} 台</span>
+          <span v-if="!isMobile" class="srv-cream-quota">上限 {{ S.maxServers }} 台</span>
+          <span v-if="!isMobile" class="srv-cream-helper">修改后自动保存</span>
+          <div class="srv-toolbar-actions">
+            <template v-if="!isMobile">
+              <button class="srv-cream-link" type="button" :disabled="!group || working" @click="showJson = true"><UiIcon name="braces" :size="14" />查看 JSON</button>
+              <UiMenu :items="batchItems" @select="batchAction">
+                <template #trigger="{ attrs, toggle }">
+                  <button v-bind="attrs" class="srv-cream-link" type="button" @click="toggle"><UiIcon name="list-checks" :size="14" />批量管理</button>
+                </template>
+              </UiMenu>
+            </template>
+            <button class="srv-cream-add" type="button" :disabled="!group || working || atServerLimit"
+              :title="atServerLimit ? '每群最多 20 台服务器' : undefined" @click="openAddServer">
+              <UiIcon name="plus" :size="16" />{{ isMobile ? "添加" : "添加服务器" }}
+            </button>
+          </div>
+        </template>
+        <template v-else>
+          <h2 v-if="!isMobile">服务器列表</h2><span v-else class="srv-mobile-count">{{ servers.length }} / 20 台服务器</span>
+          <div class="srv-toolbar-actions">
+            <template v-if="!isMobile">
+              <UiButton kind="sec" :disabled="!group || working" @click="showJson = true">
+                <UiIcon name="braces" :size="16" />查看 JSON
+              </UiButton>
+              <UiMenu :items="batchItems" label="批量管理" icon="list-checks" @select="batchAction" />
+            </template>
+            <UiButton kind="pri" :disabled="!group || working || atServerLimit"
+              :title="atServerLimit ? '每群最多 20 台服务器' : undefined" @click="openAddServer">
+              <UiIcon name="plus" :size="16" />{{ isMobile ? "添加" : "添加服务器" }}
             </UiButton>
-            <UiMenu :items="batchItems" label="批量管理" icon="list-checks" @select="batchAction" />
-          </template>
-          <UiButton kind="pri" :disabled="!group || working || atServerLimit"
-            :title="atServerLimit ? '每群最多 20 台服务器' : undefined" @click="openAddServer">
-            <UiIcon name="plus" :size="16" />{{ isMobile ? "添加" : "添加服务器" }}
-          </UiButton>
-        </div>
+          </div>
+        </template>
       </div>
 
       <div v-if="!isMobile && !isCream" class="srv-table-scroll">
@@ -1009,7 +1079,41 @@ async function refreshModState(server: OfficialServer) {
         </div>
       </div>
 
-      <div v-else-if="(isMobile || isCream) && servers.length" class="srv-mobile-list">
+      <div v-else-if="isCream && servers.length" class="srv-cream-grid">
+        <article v-for="(server, index) in servers" :key="server.server_id || 'new-' + index" class="srv-cream-card" :class="{ 'is-hidden': server.hidden }">
+          <div class="srv-cream-card-head">
+            <span class="srv-cream-tile"><UiIcon name="server" :size="20" /></span>
+            <b class="srv-cream-name">{{ server.name }}</b>
+            <span class="srv-cream-stamp" :class="'is-' + modBadge(server).tone" :title="modBadge(server).title">{{ modBadge(server).text }}</span>
+          </div>
+          <div class="srv-cream-remark">
+            <span v-if="server.hidden" class="srv-cream-tag">隐藏</span>
+            <span v-if="server.remark_display" class="srv-cream-tag">{{ server.remark_src === "motd" && server.remark_motd ? "MOTD" : "手填" }}</span>
+            <span class="srv-cream-remark-text" :title="server.remark_display ? remarkTitle(server) : undefined"><RemarkText :runs="server.remark_runs" :fallback="server.remark_display || '-'" /></span>
+          </div>
+          <div class="srv-cream-host">
+            <UiIcon name="server" :size="12" />
+            <span class="srv-cream-host-name">{{ serverAddress(server) }}</span>
+            <span class="srv-cream-host-spacer" />
+            <span class="srv-cream-api">API <b>{{ server.api_port ?? "未配置" }}</b></span>
+          </div>
+          <div class="srv-cream-card-foot">
+            <span class="srv-cream-login" :title="modTitle(server)"><span>登录限制</span><UiSwitch :on="modOn(server)" :disabled="!modWritable(server) || whitelistBusy[server.server_id]" :aria-label="server.name + '登录限制'" :title="modTitle(server)" @toggle="toggleOfficialWhitelist(server)" /></span>
+            <span class="srv-cream-token" :class="{ 'is-set': hasConsoleToken(server) }" :title="tokTitle(server)"><UiIcon name="key" :size="11" />{{ hasConsoleToken(server) ? "已设置" : "未设置" }}</span>
+            <div class="srv-cream-actions">
+              <button class="srv-cream-act" type="button" :aria-label="server.name + '编辑'" title="编辑" @click="openEditServer(server)"><UiIcon name="pencil" :size="14" /></button>
+              <button class="srv-cream-act" type="button" :aria-label="server.name + '显示或隐藏'" :title="server.hidden ? '恢复官方群展示与查询' : '从官方群撤下并停止查询'" @click="toggleHidden(server)"><UiIcon :name="server.hidden ? 'eye' : 'eye-off'" :size="14" /></button>
+              <UiMenu :items="serverItems(server, index)" @select="(value) => serverAction(value, server, index)">
+                <template #trigger="{ attrs, toggle }">
+                  <button v-bind="attrs" class="srv-cream-act" type="button" :aria-label="server.name + '更多操作'" @click="toggle"><UiIcon name="ellipsis" :size="15" /></button>
+                </template>
+              </UiMenu>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <div v-else-if="isMobile && servers.length" class="srv-mobile-list">
         <article v-for="(server, index) in servers" :key="server.server_id || 'new-' + index" class="srv-mobile-card"
           :class="{ 'is-hidden': server.hidden }">
           <div class="srv-mobile-card-title"><span class="srv-index">{{ String(index + 1).padStart(2, "0") }}</span><b class="srv-server-name">{{ server.name }}</b>
@@ -1052,6 +1156,11 @@ async function refreshModState(server: OfficialServer) {
         </article>
       </div>
 
+      <div v-if="isCream && servers.length" class="srv-cream-footnote">
+        <UiIcon name="info" :size="15" />
+        <span>隐藏后从 /在线 撤下并停止采集，绑定与 Token 保留。更多菜单可调整顺序、管理 Token 或删除。每群最多 20 台服务器。</span>
+      </div>
+
       <div v-if="!servers.length" class="srv-empty" role="status">
         <template v-if="initializing || (working && !state)">
           <UiIcon name="refresh" :size="24" /><b>正在读取配置</b><span>加载完成后展示服务器状态。</span>
@@ -1076,8 +1185,10 @@ async function refreshModState(server: OfficialServer) {
 
     <section class="srv-rules" aria-label="本群规则">
       <header class="srv-section-heading">
+        <span v-if="isCream" class="srv-cream-rule-icon"><UiIcon name="slider" :size="15" /></span>
         <h2>本群规则</h2><span>仅应用于当前群</span>
       </header>
+      <div class="srv-rules-body">
       <div class="srv-rule-row">
         <div class="srv-rule-copy"><b>启用本群功能</b><span>仅作用于当前群；关闭后查询、绑定与管理命令不再响应，其他群和数据不受影响。</span></div>
         <UiSwitch :on="!!group?.enabled" :disabled="!group || working" aria-label="启用本群功能"
@@ -1118,7 +1229,7 @@ async function refreshModState(server: OfficialServer) {
         <UiSwitch :on="!!policy?.bind_require_nickname" :disabled="!group || working" aria-label="绑定时校验群昵称"
           @toggle="togglePolicy('bind_require_nickname', !policy?.bind_require_nickname)" />
       </div>
-      <div class="srv-bind-rule" :class="{ 'is-disabled': !policy?.bind_require_nickname }">
+      <div v-if="!isCream" class="srv-bind-rule" :class="{ 'is-disabled': !policy?.bind_require_nickname }">
         <div class="srv-rule-select"><label v-if="!isMobile">匹配方式</label>
           <UiSelect :model-value="bindRule" :options="bindOptions" :disabled="!policy?.bind_require_nickname || working"
             aria-label="官方群昵称匹配方式" @change="chooseBindRule" />
@@ -1136,7 +1247,31 @@ async function refreshModState(server: OfficialServer) {
             :class="{ 'is-invalid': bindTemplateInvalid }">必须且只能包含一个 {gameId}，最多 64 个字符。</span>
         </div>
       </div>
+      </div>
       <!-- QQ 官方平台无法在成员未发言时获取群昵称；先隐藏昵称检测开关与忽略名单，后端字段保留。 -->
+    </section>
+
+    <section v-if="isCream" class="srv-cream-bind" :class="{ 'is-disabled': !policy?.bind_require_nickname }" aria-label="官方群昵称匹配">
+      <div class="srv-cream-bind-copy">
+        <b>官方群昵称匹配</b>
+        <span>绑定前校验群昵称；修改后即时保存。</span>
+      </div>
+      <div class="srv-cream-bind-fields">
+        <div class="srv-rule-select">
+          <UiSelect :model-value="bindRule" :options="bindOptions" :disabled="!policy?.bind_require_nickname || working"
+            aria-label="官方群昵称匹配方式" @change="chooseBindRule" />
+        </div>
+        <div class="srv-rule-preview">
+          <span>符合规则的昵称</span>
+          <div class="srv-preview-value" :class="{ 'is-invalid': bindTemplateInvalid }"><UiIcon name="check" :size="15" /><span>{{ bindExample }}</span></div>
+        </div>
+        <button class="srv-cream-help" type="button" @click="showBindHelp = true">规则说明 <UiIcon name="chevron-right" :size="14" /></button>
+      </div>
+      <div v-if="bindRule === 'template'" class="srv-template-field" @focusout="saveBindTemplate">
+        <label>昵称模板</label>
+        <UiInput v-model="bindTemplateValue" placeholder="MC:{gameId}" :disabled="!policy?.bind_require_nickname || working" mono @enter="saveBindTemplate" />
+        <span :class="{ 'is-invalid': bindTemplateInvalid }">必须且只能包含一个 {gameId}，最多 64 个字符。</span>
+      </div>
     </section>
 
     <div class="srv-save-note">
@@ -1178,6 +1313,7 @@ async function refreshModState(server: OfficialServer) {
           </label>
         </div>
         <p class="official-json-help">QQ 群号只用于玩家提示，只能填写数字；群别名选填，最多 8 个中文字符（或 16 个英文字符）。</p>
+        <GroupWeightControl v-model="metaWeight" :disabled="working" />
         <p class="official-id">模组绑定群键：<code>{{ group.group_openid }}</code></p>
       </div>
       <template #foot>

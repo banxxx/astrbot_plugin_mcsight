@@ -49,6 +49,8 @@
 .srv-empty b { color: var(--ink); font-size: 15px; font-weight: 600; }
 .srv-empty span { font-size: 13px; }
 .srv-rules { order: 4; overflow: hidden; border: 1px solid var(--bd); border-radius: 12px; background: var(--surface); }
+/* 经典主题保持原有卡片结构；奶油主题把这一层变成独立的两列白卡。 */
+.srv-rules-body { display: contents; }
 .srv-section-heading { display: flex; align-items: center; gap: 12px; padding: 13px 18px; border-bottom: 1px solid var(--row); }
 .srv-section-heading > span { color: var(--ink3); font-size: 12px; }
 .srv-rule-row { display: flex; align-items: center; gap: 16px; padding: 11px 18px; border-bottom: 1px solid var(--row); }

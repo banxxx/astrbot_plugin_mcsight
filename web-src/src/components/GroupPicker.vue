@@ -2,6 +2,7 @@
 import { computed, nextTick, ref, useId, watch } from "vue";
 import UiIcon from "./UiIcon.vue";
 import { S } from "../store";
+import { sortGroupsByWeight } from "../lib/groupFields";
 import { useAnchoredPopup } from "./useAnchoredPopup";
 
 const open = ref(false);
@@ -12,10 +13,20 @@ const trigger = ref<HTMLButtonElement | null>(null);
 const search = ref<HTMLInputElement | null>(null);
 const popup = ref<HTMLElement | null>(null);
 const listId = `groups-${useId()}`;
+const currentGroup = computed(() => S.groups.find((group) => group.gid === S.gid));
+const isCream = computed(() => S.skin === "cream");
+/* 奶油主题的群选择器按画布展示「别名 · 群号」，经典主题仍只显示群号。 */
+const triggerLabel = computed(() => {
+  if (!S.gid) return "尚无群配置";
+  if (S.skin !== "cream") return S.gid;
+  const alias = currentGroup.value?.alias?.trim();
+  return alias ? `${alias} · ${S.gid}` : S.gid;
+});
 const list = computed(() => {
   const query = filter.value.trim();
-  if (!query) return S.groups;
-  return S.groups.filter((group) => group.gid.includes(query) || group.alias?.includes(query));
+  const groups = sortGroupsByWeight(S.groups);
+  if (!query) return groups;
+  return groups.filter((group) => group.gid.includes(query) || group.alias?.includes(query));
 });
 const { popupStyle, popupTarget, reposition } = useAnchoredPopup(open, box, popup, { minWidth: 280, maxHeight: 360 });
 function countOf(group: { gid: string; server_count: number }) {
@@ -61,11 +72,11 @@ watch(filter, () => { active.value = list.value.length ? 0 : -1; });
   <div ref="box" class="pick">
     <button ref="trigger" class="trig" :class="{ on: open }" type="button" aria-haspopup="listbox"
       :aria-expanded="open" :aria-controls="listId" aria-label="选择当前群" :disabled="!S.groups.length" @click="toggle" @keydown="keydown">
-      <span>{{ S.gid || "尚无群配置" }}</span>
+      <span>{{ triggerLabel }}</span>
       <span class="chevron"><UiIcon :name="open ? 'chevron-up' : 'chevron-down'" :size="16" /></span>
     </button>
     <Teleport :to="popupTarget">
-      <div v-if="open" ref="popup" class="group-menu" :style="popupStyle" @keydown="keydown">
+      <div v-if="open" ref="popup" class="group-menu" :class="{ 'is-cream': isCream }" :style="popupStyle" @keydown="keydown">
         <div class="group-filter">
           <UiIcon name="search" :size="16" />
           <input ref="search" v-model="filter" aria-label="输入群号筛选" placeholder="输入群号筛选" inputmode="numeric" />
@@ -76,8 +87,15 @@ watch(filter, () => { active.value = list.value.length ? 0 : -1; });
             @pointerdown.prevent @pointermove="active = index" @click="pick(group.gid)">
             <span class="selection"><UiIcon v-if="group.gid === S.gid" name="check" :size="16" /></span>
             <span class="group-main">
-              <span class="group-id">{{ group.gid }}</span>
-              <span v-if="group.alias" class="group-alias">{{ group.alias }}</span>
+              <template v-if="isCream">
+                <span v-if="group.alias" class="group-alias">{{ group.alias }}</span>
+                <span v-if="group.alias" class="group-sep" aria-hidden="true">·</span>
+                <span class="group-id">{{ group.gid }}</span>
+              </template>
+              <template v-else>
+                <span class="group-id">{{ group.gid }}</span>
+                <span v-if="group.alias" class="group-alias">{{ group.alias }}</span>
+              </template>
             </span>
             <span class="count">{{ countOf(group) }} 台服务器</span>
           </button>
@@ -110,6 +128,28 @@ watch(filter, () => { active.value = list.value.length ? 0 : -1; });
 .group-option.selected { background: var(--ac-soft); color: var(--ac); font-weight: 500; }
 .group-option.active:not(.selected), .group-option:hover:not(.selected) { background: #f8f9ff; }
 .group-empty { padding: 12px; font-size: 12px; color: var(--ink3); }
+/* 奶油主题的群列表用单行「别名 · 群号」，与触发器保持一致，避免双行撑高每项。 */
+.group-menu.is-cream { min-width: min(280px, calc(100vw - 24px)); }
+.group-menu.is-cream .group-option {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  column-gap: 10px;
+  align-items: center;
+  min-height: 40px;
+  padding: 4px 10px;
+}
+.group-menu.is-cream .group-main { display: flex; flex-direction: row; align-items: center; gap: 6px; min-width: 0; height: auto; overflow: hidden; }
+.group-menu.is-cream .group-id,
+.group-menu.is-cream .group-alias { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.group-menu.is-cream .group-id { flex: none; color: #6a5e73; font-size: 12px; line-height: 18px; font-variant-numeric: tabular-nums; }
+.group-menu.is-cream .group-alias { flex: 0 1 auto; min-width: 0; color: #3e3448; font-size: 13px; line-height: 20px; }
+.group-menu.is-cream .group-sep { flex: none; color: #9b8fa3; font-size: 12px; line-height: 18px; }
+.group-menu.is-cream .group-option .count { color: #6a5e73; font-size: 11.5px; white-space: nowrap; }
+.group-menu.is-cream .group-option.selected .group-alias { color: #5b46a8; }
+.group-menu.is-cream .group-option.selected .group-id { color: #7458c4; }
+@media (max-width: 900px), (max-height: 520px) {
+  .group-menu.is-cream .group-option { min-height: 44px; }
+}
 @media (max-width: 900px), (max-height: 520px) {
   .pick { width: 100%; }
   .trig, .group-filter, .group-option { min-height: 44px; }

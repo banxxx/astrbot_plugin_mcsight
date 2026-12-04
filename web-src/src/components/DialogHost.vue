@@ -11,6 +11,7 @@ import UiModal from "./UiModal.vue";
 import UiNotice from "./UiNotice.vue";
 import UiSecretInput from "./UiSecretInput.vue";
 import UiSwitch from "./UiSwitch.vue";
+import GroupWeightControl from "./GroupWeightControl.vue";
 import {
   S,
   activePlatform,
@@ -47,6 +48,7 @@ const name = computed(() => d.value?.name || "");
 const officialMode = computed(() => payload.value.platform === "qq_official" || activePlatform.value === "qq_official");
 
 const f = reactive<Record<string, string>>({});
+const groupWeight = ref(0);
 const selected = reactive<Record<string, boolean>>({});
 const batchResult = reactive({ message: "", failed: [] as string[] });
 const jsonText = reactive({ file: "", text: "", error: "" });
@@ -224,6 +226,7 @@ const delGroupReady = computed(() => (f.confirm ?? "").trim() === "确认删除"
 const footerDisabled = computed(
   () =>
     busy.value ||
+    (name.value === "edit-server" && syncing.value) ||
     (name.value === "batch-del" && !selectedNames.value.length) ||
     (name.value === "del-group" && !delGroupReady.value) ||
     (name.value === "add-server" && servers.value.length >= S.maxServers) ||
@@ -371,6 +374,7 @@ watch(
       f.display = "";
     } else if (cur.name === "edit-group") {
       f.alias = clipAlias(String(S.group?.alias ?? ""));
+      groupWeight.value = S.group?.weight ?? 0;
     } else if (cur.name === "batch-add") {
       f.text = "";
     } else if (cur.name === "batch-del") {
@@ -447,7 +451,7 @@ onBeforeUnmount(() => {
 watch(
   () => [f.host, f.port],
   () => {
-    if (name.value !== "add-server") return;
+    if (!FORMS.includes(name.value)) return;
     previewSeq += 1;
     motdPreview.text = "";
     motdPreview.error = "";
@@ -611,18 +615,20 @@ async function submitAddServer() {
 }
 
 async function submitEditServer() {
-  if (!validateServer()) return;
+  if (syncing.value || !validateServer()) return;
   await run("edit", async () => {
     const s = srv.value;
     if (!s) return;
     const finalName = f.name || s.name;
-    const r = await api.serverUpdate(S.gid, {
+    const gid = S.gid;
+    const remarkSrc = f.remark_src;
+    const r = await api.serverUpdate(gid, {
       name: s.name,
       new_name: finalName,
       host: f.host,
       api_port: f.port,
       remark: f.remark,
-      remark_src: f.remark_src,
+      remark_src: remarkSrc,
     });
     S.group = r;
     srvKey.value = finalName;
@@ -632,8 +638,18 @@ async function submitEditServer() {
       tokenMsg = `；${t.message}`;
       await loadGroup();
     }
+    let motdMsg = "";
+    if (remarkSrc === "motd") {
+      try {
+        const sync = await api.serverRemarkSync(gid, finalName.trim());
+        if (S.gid === gid) S.group = sync.group;
+        motdMsg = `；${sync.message}`;
+      } catch (err) {
+        motdMsg = `；MOTD 同步失败：${err instanceof ApiError ? err.message : String(err)}`;
+      }
+    }
     closeDialog();
-    toast(`已保存「${finalName}」${tokenMsg}`);
+    toast(`已保存「${finalName}」${tokenMsg}${motdMsg}`);
   });
 }
 
@@ -663,12 +679,25 @@ const syncing = ref(false);
 async function syncRemarkMotd() {
   const s = srv.value;
   if (!s || syncing.value) return;
+  if (motdTargetChanged.value) {
+    await fetchMotdPreview();
+    return;
+  }
+  const gid = S.gid;
+  const dialog = S.dialog;
   syncing.value = true;
+  motdPreview.error = "";
   try {
     await run("sync", async () => {
-      const r = await api.serverRemarkSync(S.gid, s.name);
-      S.group = r.group;
-      toast(r.message);
+      try {
+        const r = await api.serverRemarkSync(gid, s.name);
+        if (S.gid === gid) S.group = r.group;
+        if (S.dialog === dialog) motdPreview.error = r.failed.find(item => item.name === s.name)?.reason ?? "";
+        toast(r.message);
+      } catch (err) {
+        if (S.dialog === dialog) motdPreview.error = err instanceof ApiError ? err.message : String(err);
+        throw err;
+      }
     });
   } finally {
     syncing.value = false;
@@ -705,34 +734,41 @@ async function fetchMotdPreview() {
 /* 开关已经打开、地址也填完了：失焦就自动取一次，不用再特意点按钮。
    只在这种明确意图下自动请求，避免用户只是路过地址框就发网络查询。 */
 function maybeFetchMotdOnBlur() {
-  if (name.value !== "add-server" || f.remark_src !== "motd") return;
+  if (!showingMotdPreview.value || f.remark_src !== "motd") return;
   if (!f.host.trim() || motdPreview.text || motdPreview.loading) return;
   void fetchMotdPreview();
 }
 
 function setRemarkSrc(value: boolean) {
+  if (busy.value || syncing.value) return;
   f.remark_src = value ? "motd" : "manual";
-  // 编辑时刚选上 MOTD 但还没采到过值：当场替他取一次，省得对着空备注猜下一步。
-  if (value && name.value === "edit-server" && !srv.value?.remark_motd) void syncRemarkMotd();
+  // 每次启用都刷新，已有缓存也不能代替这次的服务器读数。
+  if (value && name.value === "edit-server") void syncRemarkMotd();
   // 添加时地址已经填好：打开开关就顺手取一次，让用户提交前能看到真实 MOTD。
   if (value && name.value === "add-server" && f.host.trim() && !motdPreview.text && !motdPreview.loading) {
     void fetchMotdPreview();
   }
 }
 
+const motdTargetChanged = computed(() => name.value === "edit-server" && !!srv.value
+  && (f.host.trim() !== srv.value.host || (f.port.trim() || "") !== String(srv.value.api_port ?? "")));
+const showingMotdPreview = computed(() => name.value === "add-server" || motdTargetChanged.value);
+
 /* 真正取到 MOTD 时才用主题色突出；提示语、获取中、失败原因仍走灰阶 */
 const hasMotdValue = computed(() => {
-  if (name.value === "add-server") return !motdPreview.loading && !motdPreview.error && !!motdPreview.text;
-  return !!srv.value?.remark_motd;
+  if (showingMotdPreview.value) return !motdPreview.loading && !motdPreview.error && !!motdPreview.text;
+  return !syncing.value && !motdPreview.error && !!srv.value?.remark_motd;
 });
 
 function motdTimeText(): string {
-  if (name.value === "add-server") {
+  if (showingMotdPreview.value) {
     if (motdPreview.loading) return "正在获取…";
     if (motdPreview.error) return "获取失败";
-    if (motdPreview.text) return "已获取，添加时写入缓存";
+    if (motdPreview.text) return "已获取，保存后刷新缓存";
     return "填好地址后可先获取";
   }
+  if (syncing.value) return "正在同步…";
+  if (motdPreview.error) return "同步失败";
   const at = Number(srv.value?.remark_motd_at || 0);
   if (!at) return "还没采到过值";
   const d = new Date(at * 1000);
@@ -742,11 +778,13 @@ function motdTimeText(): string {
 
 /* 采到的值要在弹窗里当场看得见：只显示时间等于让用户信不过那次同步的结果 */
 function motdValueText(): string {
-  if (name.value === "add-server") {
+  if (showingMotdPreview.value) {
     if (motdPreview.loading) return "正在向服务器查询 MOTD…";
     if (motdPreview.error) return `获取失败：${motdPreview.error}`;
     return motdPreview.text || "填好主机地址后点「获取 MOTD」，或提交后自动采集";
   }
+  if (syncing.value) return "正在向服务器查询 MOTD…";
+  if (motdPreview.error) return `同步失败：${motdPreview.error}`;
   return srv.value?.remark_motd || "还没有值：点「立即同步」或在群里跑一次 /在线";
 }
 
@@ -905,9 +943,9 @@ async function submitEditGroup() {
   }
   delete fieldErrors.alias;
   await run("editgroup", async () => {
-    const r = await api.groupUpdate(S.gid, alias);
+    const r = await api.groupUpdate(S.gid, alias, groupWeight.value);
     S.group = r;
-    /* 别名会出现在「当前群」下拉里，同步刷新 summary 让下拉立即跟上 */
+    /* 群别名与权重保存后立即刷新下拉选项及顺序。 */
     await loadSummary();
     closeDialog();
     toast("群信息已保存");
@@ -1107,14 +1145,14 @@ async function submitReload() {
             <label class="field-label">使用服务端 MOTD</label>
             <p class="field-help">开启后，在线卡片使用服务端介绍作为备注。</p>
           </div>
-          <UiSwitch :on="f.remark_src === 'motd'" aria-label="使用服务端 MOTD" @toggle="setRemarkSrc(f.remark_src !== 'motd')" />
+          <UiSwitch :on="f.remark_src === 'motd'" :disabled="busy || syncing" aria-label="使用服务端 MOTD" @toggle="setRemarkSrc(f.remark_src !== 'motd')" />
         </div>
         <div class="motd-result">
           <div class="motd-copy">
-            <p class="motd-value" :class="{ muted: !hasMotdValue || f.remark_src !== 'motd', error: !!motdPreview.error }"><RemarkText :runs="name === 'add-server' && !motdPreview.loading && !motdPreview.error && motdPreview.text ? motdPreview.runs : null" :fallback="motdValueText()" /></p>
+            <p class="motd-value" :class="{ muted: !hasMotdValue || f.remark_src !== 'motd', error: !!motdPreview.error }"><RemarkText :runs="showingMotdPreview && hasMotdValue ? motdPreview.runs : null" :fallback="motdValueText()" /></p>
             <p class="field-help">{{ motdTimeText() }}</p>
           </div>
-          <UiButton v-if="name === 'edit-server'" :disabled="syncing || busy" @click="syncRemarkMotd">
+          <UiButton v-if="name === 'edit-server'" :disabled="syncing || motdPreview.loading || busy" @click="syncRemarkMotd">
             <UiIcon name="refresh" :size="16" :class="{ spinning: syncing }" />{{ syncing ? "同步中…" : "立即同步" }}
           </UiButton>
           <UiButton v-else :disabled="motdPreview.loading || !f.host.trim() || busy" @click="fetchMotdPreview">
@@ -1199,6 +1237,7 @@ async function submitReload() {
       <UiField for="group-alias-edit" label="群别名" help="选填；最多 8 个中文字符（或 16 个英文字符），留空即清除。" :err="fieldErrors.alias">
         <UiInput id="group-alias-edit" v-model="onebotAlias" :maxlength="16" placeholder="例如：生存服玩家群" :error="!!fieldErrors.alias" />
       </UiField>
+      <GroupWeightControl v-model="groupWeight" :disabled="busy" />
       <p class="field-help">QQ 群号（{{ S.gid }}）不可修改。</p>
     </template>
 

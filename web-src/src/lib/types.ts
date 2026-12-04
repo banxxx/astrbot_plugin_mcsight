@@ -75,6 +75,8 @@ export interface GroupPayload {
   storage?: string;
   /** 群别名（选填）；未设置时为空串 */
   alias: string;
+  /** 当前群选择器的排序权重：0–999，越小越靠上。 */
+  weight: number;
   servers: ServerEntry[];
   mod_count: number;
   token_count: number;
@@ -87,6 +89,7 @@ export interface GroupPayload {
 export interface GroupBrief {
   gid: string;
   alias: string;
+  weight: number;
   server_count: number;
   mod_count: number;
   token_count: number;
@@ -183,6 +186,8 @@ export interface OneBotBackupGroup {
   scope_id: string;
   enabled: boolean;
   alias: string;
+  /** 旧备份没有此字段，导入时使用 0。 */
+  weight?: number;
   policy: GroupPolicy;
   nickname_ignore: string[];
   servers: OneBotBackupServer[];
@@ -323,6 +328,7 @@ export interface OfficialGroup {
   group_openid: string;
   revision: number;
   alias: string;
+  weight: number;
   display_group: string;
   enabled: boolean;
   servers: OfficialServer[];
