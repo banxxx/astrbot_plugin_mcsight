@@ -630,7 +630,7 @@ class OfficialRuntime:
                 # “管理指引”本身即管理页入口，不允许通过参数退回第 1 页。
                 await self._guide_command(scope, sender,
                                           "2" if command == "管理指引" else arguments,
-                                          group, page_revision[1])
+                                          group, tuple(sorted(environment_admins)))
                 return
             if command == "sid":
                 # 引导用命令：不要求群已启用或已有超管，回复后自动撤回。

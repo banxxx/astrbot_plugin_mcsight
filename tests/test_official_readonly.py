@@ -1069,6 +1069,16 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bind_event.sent, [("image", b"official_bind")])
         self.assertEqual(kinds, ["help", "bind"])
 
+    async def test_unregistered_group_can_open_common_guide(self):
+        runtime = self.make_runtime()
+        common = Event("/mc guide", message_id="EVENT_GUIDE_UNREGISTERED")
+        await runtime.handle(common)
+        self.assertEqual([kind for kind, _ in common.sent], ["markdown"])
+        admin = Event("/mc guide 2", message_id="EVENT_GUIDE_ADMIN_UNREGISTERED")
+        with patch.object(runtime_module, "debounce_gate", return_value=(True, 0)):
+            await runtime.handle(admin)
+        self.assertIn("尚未启用", admin.sent[0][1])
+
     async def test_guide_page_one_uses_command_buttons_not_callbacks(self):
         runtime = self.make_runtime()
         _, group = self.approve()

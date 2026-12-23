@@ -213,7 +213,9 @@ class OfficialBindingCommands:
             diagnostic = "诊断：capabilities/" + error.category
             if error.fields:
                 diagnostic += "（" + "、".join(error.fields) + "）"
-            lines = ["❌ " + cls._label(command), "错误：" + str(error)]
+            message = ("模组已响应，但官方绑定范围不一致。请核对插件与模组的环境 ID、群 OpenID 和服务器 UUID。"
+                       if error.code == "SCOPE_MISMATCH" else str(error))
+            lines = ["❌ " + cls._label(command), "错误：" + message]
             if command == "bind":
                 lines.append("本次尚未提交绑定。")
             lines.append(diagnostic)

@@ -381,6 +381,19 @@ class CommandIntegrationTests(unittest.TestCase):
         self.assertIsNone(self.operation())
         self.assertEqual(len(connection.requests), 1)
 
+    def test_capability_scope_mismatch_explains_which_settings_to_check(self):
+        import test_official_transport as wire
+        connection = wire.Connection(wire.Response(wire.envelope(code="SCOPE_MISMATCH", success=False), status=404))
+        self.host.peer_factory = lambda target, source, guard: wire.transport.V2TokenPeer(
+            wire.transport.V2ModClient(target, connection_factory=lambda *_: connection),
+            lambda: wire.CREDENTIAL, revalidate=guard)
+        with self.assertLogs(wire.transport.LOGGER, level="WARNING"):
+            text = " ".join(self.execute())
+        self.assertIn("环境 ID、群 OpenID 和服务器 UUID", text)
+        self.assertIn("本次尚未提交绑定", text)
+        self.assertIsNone(self.operation())
+        self.assertEqual([request[0][0] for request in connection.requests], ["GET"])
+
     def test_missing_card_does_not_fall_back_to_username_or_create_binding(self):
         self.execute(event=replace(self.event, nickname=""))
         self.assertIsNone(self.operation())
