@@ -19,7 +19,7 @@ from .official_binding_commands import COMMANDS as BINDING_COMMANDS, OfficialBin
 from .official_binding_recovery import OfficialFollowupRecovery
 from .official_binding_admin import OfficialBindingAdmin
 from .official_bindings import BindingError
-from .official_queries import (QueryDocument, QueryService, StatisticsQuery, render_pages,
+from .official_queries import (QueryDocument, QueryService, StatisticsQuery, clean, render_pages,
                                render_text_pages, render_official_pages, render_statistics_pages_async,
                                render_official_help_image, render_unbound_pages)
 from .official_delivery import OfficialApiError, transport_for, checked_response
@@ -39,9 +39,9 @@ HELP = ("MCSight · QQ 官方群\n"
         "/命令指引、/管理指引：直接打开常用 / 管理指引（后者仅群管理员）\n"
         "/mc sid：显示你自己的官方 member_openid，10 秒后自动撤回\n"
         "/mc bindhelp：查看官方绑定开放状态\n"
-        "/mc bind <六位码> [-s 服务器名]；/mc unbind [游戏名|all] [-s 服务器名]\n"
+        "/mc bind <六位绑定码> [-s 服务器名]；/mc unbind [游戏名|all] [-s 服务器名]\n"
         "/mc check [游戏名|user 官方标识|@成员] [-s 服务器名|all]\n"
-        "/mc operation <操作编号> [retry [原六位码]|cancel] [-s 服务器名]\n"
+        "/mc operation <操作编号> [retry [原绑定码]|cancel] [-s 服务器名]\n"
         "/mc broadcast [服务器名|all] <内容>（也可 -s）；/mc console [-s] <服务器名> <命令>\n"
         "/mc add|edit|del|hide|show：管理员维护服务器；/mc command <编号>：查询写操作回执\n"
         "/mc batchadd|batchremove|move|swap：批量和排序；/mc lastonline 开|关\n"
@@ -93,7 +93,7 @@ def _member_label(nickname):
 
 BIND_HELP = ("QQ 官方群须重新配置和绑定，不沿用旧 OneBot 身份或记录。"
              "管理员按交付说明配置 hybrid、remote 或各服 local 权威；每次握手核对范围/结构/名单桥后开放绑定。"
-             "未决操作由原请求人发送 /mc operation <完整编号> retry [-s 原服务器]；首次尚未预占可追加原六位码。"
+             "未决操作由原请求人发送 /mc operation <完整编号> retry [-s 原服务器]；首次尚未预占可追加原绑定码。"
              "中止用 cancel；local 查询须完整编号和原服务器，跨服结果逐服确认。"
              "管理员可 /mc check @成员 或 /mc unbind @成员 -s 原服；数字QQ号不当作官方身份。部署后仍须实际 QQ/MC/数据库验收。")
 
@@ -1042,7 +1042,11 @@ class OfficialRuntime:
         revalidate()
         if isinstance(sender, OfficialSender):
             sender.revalidate = revalidate
-        pages = render_text_pages(title, lines)
+        if title:
+            pages = render_text_pages(title, lines)
+        else:
+            text = "\n".join(clean(line, 1800) for line in lines)
+            pages = [text] if len(text) <= 1550 else render_text_pages("绑定结果", lines)
         self.pages.put(scope, page_revision, [], pages, minimum_permission=minimum_permission)
         payload, count = self.pages.get_text(scope, page_revision, 1)
         await sender.text(payload)

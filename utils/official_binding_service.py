@@ -13,6 +13,7 @@ import re
 import time
 
 from .official_core import OfficialError, identifier, uuid_value
+from .official_binding_code import normalize as normalize_code
 from .official_bindings import BindingError, GAME_RE, HEX_64, MAX_TARGETS, TERMINAL, _revision
 
 
@@ -103,8 +104,10 @@ class OfficialBindingService:
         uuid_value(values["operation_id"])
         if not isinstance(values["request_key"], str) or not HEX_64.fullmatch(values["request_key"]):
             raise BindingError("INVALID_INPUT", "请求幂等键无效。")
-        if not isinstance(values["token_code"], str) or not re.fullmatch(r"[0-9]{6}", values["token_code"]):
-            raise BindingError("INVALID_INPUT", "验证码必须为六位数字。")
+        code = normalize_code(values["token_code"])
+        if code is None:
+            raise BindingError("INVALID_INPUT", "验证码必须为六位绑定码。")
+        values["token_code"] = code
         if values.get("server_id", scope.server_id) != scope.server_id:
             raise BindingError("SCOPE_MISMATCH", "选定服务器与绑定范围不一致。")
         if values.get("game_id") is not None and (not isinstance(values["game_id"], str)
@@ -314,8 +317,10 @@ class OfficialBindingService:
         try:
             scope, op_id = _scope(scope), uuid_value(operation_id)
             operation = self._visible_operation(scope, op_id, "recover")
-            if token_code is not None and (not isinstance(token_code,str) or not re.fullmatch(r"[0-9]{6}",token_code)):
-                raise BindingError("INVALID_INPUT", "恢复验证码必须为六位数字。")
+            if token_code is not None:
+                token_code = normalize_code(token_code)
+                if token_code is None:
+                    raise BindingError("INVALID_INPUT", "恢复验证码必须为六位绑定码。")
             if operation["kind"] != "bind":
                 if operation["state"] == "PREPARED":
                     with self._policy(scope, operation, "commit") as lease:

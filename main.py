@@ -12,6 +12,7 @@ from .config import onebot_store
 from .config.whitelist_config import WhitelistManager
 from .utils import mod_http, platform_activation, stats_sampler, official_runtime
 from .utils.official_core import event_scope
+from .utils.official_center import close_shared_pool
 from .web.api import register_view_api
 from .utils.plugin_paths import data_dir
 
@@ -296,24 +297,29 @@ class MCWatcher(Star):
     # ---------- 绑定命令中文别名 ----------
     # 注意：AstrBot 在 waking_check 阶段命中 wake_prefix 后会把前缀从 message_str 中剥离，
     # 因此这里的 "/" 必须保持可选；唤醒与否由 is_at_or_wake_command 判定（同 CommandFilter）。
-    @filter.regex(r"^/?\s*(绑定|bind)\s*\d{0,6}(?:\s+-s\s+\S{1,20})?$")
+    @filter.regex(r"^\s*(?:@\S{1,64}\s+)?/?\s*(绑定|bind)(?!(?:help|check)(?=$|\s|[0-9A-Za-z]))(?=$|\s|[0-9A-Za-z])(.*)$")
     async def bind_command(self, event: AstrMessageEvent):
         """绑定游戏账号：「/绑定 <6位绑定码> [-s 服务器名]」。等同于 /mc bind"""
         if not platform_activation.accepts(event):
             return
         import re
-        if not event.is_at_or_wake_command:
-            return
         raw_msg = event.message_str.strip()
-        m = re.match(r"^/?\s*(绑定|bind)\s*(\d{0,6})(\s+-s\s+\S{1,20})?$", raw_msg)
+        if not event.is_at_or_wake_command:
+            if (event.get_platform_name() in ("qq_official", "qq_official_webhook")
+                    and re.match(r"^@\S{1,64}\s+/?\s*(绑定|bind)(?!(?:help|check)(?=$|\s|[0-9A-Za-z]))(?=$|\s|[0-9A-Za-z])", raw_msg)):
+                yield event.plain_result(
+                    "这条消息里的 @昵称 是普通文字，没有唤醒机器人。\n"
+                    "请用 QQ 的 @ 功能选中机器人，再发送：\n"
+                    "/绑定 <当前六位绑定码> -s <服务器名>"
+                )
+            return
+        # 官方消息可能保留手输的 @显示昵称；只处理已唤醒且属于生效实例的事件。
+        # 参数交给绑定层校验，避免错码或缺少 -s 参数时被正则静默丢弃。
+        m = re.fullmatch(r"\s*(?:@\S{1,64}\s+)?/?\s*(绑定|bind)(?!(?:help|check)(?=$|\s|[0-9A-Za-z]))(?=$|\s|[0-9A-Za-z])(.*)", raw_msg)
         if not m:
             return
-        token = m.group(2).strip()
-        selected = (m.group(3) or "").strip()
-        if token:
-            event.message_str = f"/mc bind {token} {selected}".rstrip()
-        else:
-            event.message_str = "/mc bind"
+        rest = m.group(2).strip()
+        event.message_str = f"/mc bind {rest}".rstrip()
         async for result in handle_mc_command(event):
             yield result
 
@@ -447,6 +453,7 @@ class MCWatcher(Star):
 
     async def terminate(self):
         self._official.close()
+        close_shared_pool()
         onebot_store.close_store()
         platform_activation.shutdown(self._activation)
         if self._startup_task is not None:

@@ -12,9 +12,10 @@ import time
 from .official_binding_policy import OfficialBindingPolicy
 from .official_binding_service import BindingScope, OfficialBindingService
 from .official_bindings import BindingError
-from .official_center import CheckedOfficialBindings, OfficialMySQLFactory
+from .official_center import (CheckedOfficialBindings, OfficialMySQLFactory,
+                              SHARED_CENTER_POOL, SHARED_PREFLIGHT_CACHE)
 from .official_core import OfficialError, read_json, uuid_value
-from .official_transport import ModTarget, V2ModClient, V2TokenPeer
+from .official_transport import FailureLogThrottle, ModTarget, V2ModClient, V2TokenPeer
 from .official_local import LocalRepository, LocalBindingService
 
 
@@ -35,11 +36,16 @@ def center_repository(settings, revalidate):
     def active():
         revalidate()
         return True
-    return CheckedOfficialBindings(OfficialMySQLFactory(lambda: dict(settings), active))
+    # 跨事件/补偿循环共用同一连接池和核验缓存，避免每条命令都重新做跨境 TLS 握手。
+    key = tuple(settings[name] for name in ("host", "port", "user", "password", "database", "ssl_ca"))
+    return CheckedOfficialBindings(OfficialMySQLFactory(lambda: dict(settings), active,
+                                                        pool=SHARED_CENTER_POOL),
+                                   preflight_cache=SHARED_PREFLIGHT_CACHE, preflight_key=key)
 
 
 def token_peer(target, token_source, revalidate):
-    return V2TokenPeer(V2ModClient(target), token_source, revalidate=revalidate)
+    # 模组侧查询中心库可能经历一次跨境连接重试；8 秒会在模组仍在处理时提前超时。
+    return V2TokenPeer(V2ModClient(target, total_timeout=15), token_source, revalidate=revalidate)
 
 
 class OfficialBindingHost:
@@ -49,6 +55,15 @@ class OfficialBindingHost:
         self.center_defaults = center_defaults
         self.settings_source = settings_source or self._settings
         self.center_factory, self.peer_factory = center_factory, peer_factory
+        # Shared by background recovery only: repeated maintenance failures for
+        # the same target/signature are logged on an exponential schedule.
+        self.recovery_failure_log = FailureLogThrottle()
+
+    def _recovery_peer(self, peer):
+        client = getattr(peer, "client", None)
+        if isinstance(peer, V2TokenPeer) and isinstance(client, V2ModClient):
+            client.failure_log = self.recovery_failure_log
+        return peer
 
     def _default_settings(self):
         """环境级文件不存在时，使用全局公共连接；是否启用由本群策略决定。
@@ -213,6 +228,7 @@ class OfficialBindingHost:
                 scope=BindingScope(environment,group_id,server_id)
                 peer=self.peer_factory(ModTarget(scope,server["host"],server["api_port"]),lambda:self.groups.runtime_token(environment),revalidate)
                 if isinstance(peer,V2TokenPeer): peer.storage_mode=mode
+                self._recovery_peer(peer)
                 peer.handshake(); center=LocalRepository(peer)
         return RecoveryContext(self,environment,groups,center,revalidate,settings=settings)
 
@@ -299,6 +315,9 @@ class RecoveryContext:
             try:
                 peer = self.host.peer_factory(ModTarget(scope, server["host"], server["api_port"]),
                     lambda: self.host.groups.runtime_token(self.environment_id), guard)
+                attach = getattr(self.host, "_recovery_peer", None)
+                if callable(attach):
+                    attach(peer)
                 if self.settings is not None:
                     mode=self.settings.server_modes.get(server_id,self.settings.storage_mode)
                     if mode=="local": raise BindingError("SCOPE_MISMATCH","local 权威不接收中心副作用。")

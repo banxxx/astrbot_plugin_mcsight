@@ -21,7 +21,7 @@ sys.modules[PACKAGE] = package
 
 
 def module(name):
-    assert name in {"official_core", "official_queries", "official_runtime", "official_bindings", "official_center", "official_protocol", "official_binding_service", "official_binding_policy", "official_binding_host", "official_binding_commands", "official_binding_recovery", "official_binding_admin", "official_transport", "official_writes", "platform_activation", "debounce"}
+    assert name in {"official_core", "official_queries", "official_runtime", "official_bindings", "official_center", "official_protocol", "official_binding_service", "official_binding_policy", "official_binding_host", "official_binding_code", "official_binding_commands", "official_binding_recovery", "official_binding_admin", "official_transport", "official_writes", "platform_activation", "debounce"}
     if PACKAGE + "." + name in sys.modules:
         return sys.modules[PACKAGE + "." + name]
     spec = importlib.util.spec_from_file_location(PACKAGE + "." + name, ROOT / "utils" / (name + ".py"))
@@ -1467,7 +1467,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         writes = Event("/mc unbind Player_A", message_id="EVENT_C")
         await runtime.handle(writes)
         # 本群未开启中心库，写入走本地路径且该服无 API 端口，必须保持关闭。
-        self.assertIn("能力未就绪", writes.sent[0][1])
+        self.assertIn("没有可访问的模组服务器", writes.sent[0][1])
 
     async def test_permission_change_during_query_prevents_sending_stale_image(self):
         runtime = self.make_runtime()
@@ -1550,6 +1550,26 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SenderTests(unittest.IsolatedAsyncioTestCase):
+    def test_rejected_response_logs_numeric_code_without_body(self):
+        delivery = sys.modules[PACKAGE + ".official_delivery"]
+        with self.assertLogs(delivery.LOGGER, level="WARNING") as logs:
+            with self.assertRaises(runtime_module.OfficialApiError) as ctx:
+                delivery.checked_response(200, {"err_code": 40054005, "message": "SYNTHETIC_PRIVATE_BODY"})
+        self.assertEqual(ctx.exception.category, "rejected")
+        joined = "\n".join(logs.output)
+        self.assertIn("status=200", joined)
+        self.assertIn("err_code=40054005", joined)
+        self.assertIn("category=rejected", joined)
+        self.assertNotIn("SYNTHETIC_PRIVATE_BODY", joined)
+
+    def test_non_at_group_message_rejection_has_specific_message(self):
+        delivery = sys.modules[PACKAGE + ".official_delivery"]
+        with self.assertLogs(delivery.LOGGER, level="WARNING"):
+            with self.assertRaises(runtime_module.OfficialApiError) as ctx:
+                delivery.checked_response(200, {"err_code": 304028})
+        self.assertEqual(ctx.exception.category, "rejected")
+        self.assertIn("@机器人", str(ctx.exception))
+
     async def test_upload_then_passive_message_and_hint_use_bounded_calls(self):
         calls = []
         async def upload(**kwargs): calls.append(("upload", kwargs)); return {"file_info": "SYNTHETIC_FILE"}

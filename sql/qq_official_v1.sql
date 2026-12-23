@@ -1,8 +1,9 @@
--- REVIEWED TEMPLATE ONLY. User executes against the chosen empty official schema.
--- No USE, credentials, IF NOT EXISTS, old-table changes or automatic migration.
--- Not yet verified against a live MySQL/TiDB instance.
--- Version-one delivery structure finalized 2026-11-19. Execute manually only.
-CREATE TABLE bindings_qqofficial (
+-- Select the intended official database in your SQL client before executing.
+-- No USE, credentials, old-table changes or automatic column migrations.
+-- Safe to resume a partial installation; the mod validates existing structures.
+-- Verified against a fresh, isolated MySQL 8.0 database on 2026-12-06.
+-- The mod also creates these missing tables when allowCenterSync=true and CREATE is permitted.
+CREATE TABLE IF NOT EXISTS bindings_qqofficial (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
     environment_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     group_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
@@ -19,7 +20,7 @@ CREATE TABLE bindings_qqofficial (
     KEY ix_official_user (environment_id, group_id, qq, state)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
-CREATE TABLE bindings_qqofficial_ops (
+CREATE TABLE IF NOT EXISTS bindings_qqofficial_ops (
     operation_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     environment_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     group_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,

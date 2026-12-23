@@ -29,6 +29,19 @@ ENV, GROUP, USER = prior.ENV, prior.GROUP, prior.USER
 OTHER = "SYNTHETIC_USER_B"
 
 
+def binding_alias(handler, *, accepts=lambda _: True):
+    """Extract the registered alias without importing AstrBot or plugin config."""
+    tree = ast.parse((prior.ROOT / "main.py").read_text(encoding="utf-8-sig"))
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MCWatcher")
+    method = deepcopy(next(node for node in cls.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "bind_command"))
+    pattern = method.decorator_list[0].args[0].value
+    method.decorator_list = []
+    namespace = {"AstrMessageEvent": prior.Event, "platform_activation": SimpleNamespace(accepts=accepts),
+                 "handle_mc_command": handler}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[])), "<synthetic-alias>", "exec"), namespace)
+    return pattern, namespace["bind_command"]
+
+
 class Peer:
     def __init__(self):
         self.calls, self.saved = [], {}
@@ -80,6 +93,27 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(commands.parse("unbind", "-s one"), (["all"], "one"))
         self.assertEqual(commands.parse("unbind", "Player_A -s one"), (["Player_A"], "one"))
         self.assertEqual(commands.parse("unbind", "all"), (["all"], None))
+
+    def test_bind_accepts_and_normalizes_six_character_crockford_codes(self):
+        self.assertEqual(commands.parse("bind", "h2k7m2"), (["H2K7M2"], None))
+        self.assertEqual(commands.parse("bind", "h2m2qo -s one"), (["H2M2Q0"], "one"))
+        self.assertEqual(commands.parse("bind", "H2M2QI"), (["H2M2Q1"], None))
+        self.assertEqual(commands.parse("bind", "H2M2QL"), (["H2M2Q1"], None))
+        self.assertEqual(commands.parse("operation", "abcdef12 retry k7m2qo"), (["abcdef12", "retry", "K7M2Q0"], None))
+        for code in ("12345", "1234567", "H2M2QU", "１２３４５６", "H2M2Q "):
+            with self.subTest(code=code):
+                with self.assertRaises(bindings.BindingError):
+                    commands.parse("bind", code)
+        with self.assertRaises(bindings.BindingError):
+            commands.parse("operation", "abcdef12 retry ABCU12")
+
+    def test_routing_tag_matches_mod_vectors(self):
+        codec = prior.module("official_binding_code")
+        self.assertEqual(len(codec.ALPHABET), 32)
+        self.assertEqual(set(codec.ALPHABET) & set("ILOU"), set())
+        self.assertEqual(codec.tag_for_server("33333333-3333-4333-8333-333333333333"), "H2")
+        self.assertEqual(codec.tag_for_server("11111111-1111-4111-8111-111111111111"), "BP")
+        self.assertEqual(codec.tag_for_server("ABC-def"), "Z7")
 
 
 class CommandIntegrationTests(unittest.TestCase):
@@ -147,7 +181,7 @@ class CommandIntegrationTests(unittest.TestCase):
         operation = self.operation()
         self.assertEqual(operation["state"], "COMMITTED")
         self.assertEqual(operation["followup"]["token_finalize"]["state"], "CONSUMED")
-        self.assertIn("镜像 PENDING；白名单 PENDING；在线限制 PENDING", " \n".join(lines))
+        self.assertEqual(lines, ["✅ 绑定成功！", "游戏ID：Player_A", "消息：绑定成功"])
         self.assertNotIn("123456", str(lines) + json.dumps(operation) + repr(self.settings))
         self.assertEqual(self.peer().calls, ["handshake", "validate", "reserve", "finalize"])
 
@@ -157,7 +191,7 @@ class CommandIntegrationTests(unittest.TestCase):
         self.execute()
         other = replace(self.event, message_id="SYNTHETIC_DUPLICATE_EVENT")
         lines = self.execute(event=other)
-        self.assertIn(operation["operation_id"], str(lines))
+        self.assertEqual(lines, ["✅ 绑定成功！", "游戏ID：Player_A", "消息：绑定成功"])
         self.assertEqual(self.peer().calls.count("reserve"), 1)
         with closing(sqlite3.connect(self.db_path)) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM bindings_qqofficial_ops").fetchone()[0], 1)
@@ -169,39 +203,183 @@ class CommandIntegrationTests(unittest.TestCase):
         self.assertEqual(self.peer(1).calls, [])
         self.assertIsNone(self.operation())
 
-    def test_automatic_location_requires_all_candidates_to_be_conclusive(self):
+    def tag_map(self):
+        alphabet = "".join(chr(c) for c in range(48, 58)) + "".join(chr(c) for c in range(65, 91) if chr(c) not in ("I", "L", "O", "U"))
+        return {server["server_id"]: alphabet[i % 32] + "A"
+                for i, server in enumerate(self.group["servers"])}
+
+    def test_automatic_location_only_probes_servers_with_matching_tag(self):
         self.update({"servers": self.group["servers"] + [prior.server("two")]})
         self.peer(1).valid = bindings.BindingError("DB_UNAVAILABLE", "synthetic unavailable")
-        lines = self.execute(arguments="123456")
+        tags = self.tag_map()
+        with patch.object(commands, "tag_for_server", tags.get):
+            lines = self.execute(arguments=tags[self.group["servers"][0]["server_id"]] + "1234")
+        self.assertEqual(lines, ["✅ 绑定成功！", "游戏ID：Player_A", "消息：绑定成功"])
+        self.assertEqual(self.operation()["state"], "COMMITTED")
+        self.assertEqual(self.peer(1).calls, [])
+
+    def test_same_tag_candidates_require_all_candidates_to_be_conclusive(self):
+        self.update({"servers": self.group["servers"] + [prior.server("two")]})
+        self.peer(1).valid = bindings.BindingError("DB_UNAVAILABLE", "synthetic unavailable")
+        with patch.object(commands, "tag_for_server", lambda _: "AA"):
+            lines = self.execute(arguments="AA1234")
         self.assertIn("-s", str(lines))
+        self.assertIn("同标签服务器", str(lines))
         self.assertIsNone(self.operation())
         self.assertNotIn("reserve", self.peer().calls)
 
-    def test_two_server_matches_do_not_create_a_center_operation(self):
+    def test_same_tag_two_server_matches_do_not_create_a_center_operation(self):
         self.update({"servers": self.group["servers"] + [prior.server("two")]})
-        lines = self.execute(arguments="123456")
+        with patch.object(commands, "tag_for_server", lambda _: "AA"):
+            lines = self.execute(arguments="AA1234")
         self.assertIn("多服命中", str(lines))
         self.assertIsNone(self.operation())
 
-    def test_unique_automatic_match_is_revalidated_before_reserving(self):
+    def test_unique_tag_match_skips_other_servers_and_reserves(self):
         self.update({"servers": self.group["servers"] + [prior.server("two")]})
-        self.peer(1).valid = False
-        self.execute(arguments="123456")
+        tags = self.tag_map()
+        with patch.object(commands, "tag_for_server", tags.get):
+            self.execute(arguments=tags[self.group["servers"][0]["server_id"]] + "1234")
         self.assertEqual(self.operation()["state"], "COMMITTED")
-        self.assertEqual(self.peer().calls.count("validate"), 2)
-        self.assertNotIn("reserve", self.peer(1).calls)
+        self.assertEqual(self.peer().calls, ["handshake", "validate", "reserve", "finalize"])
+        self.assertEqual(self.peer(1).calls, [])
 
-    def test_more_than_four_auto_candidates_require_explicit_server_without_network(self):
+    def test_more_than_four_servers_auto_route_by_tag_without_probing_others(self):
         self.update({"servers": [prior.server(str(i)) for i in range(5)]})
+        tags = self.tag_map()
+        target = self.group["servers"][2]["server_id"]
+        with patch.object(commands, "tag_for_server", tags.get):
+            lines = self.execute(arguments=tags[target] + "1234")
+        self.assertEqual(lines, ["✅ 绑定成功！", "游戏ID：Player_A", "消息：绑定成功"])
+        self.assertEqual(self.operation()["state"], "COMMITTED")
+        self.assertEqual(set(self.peers), {target})
+        self.assertEqual(self.peer(2).calls, ["handshake", "validate", "reserve", "finalize"])
+
+    def test_hidden_and_non_mod_servers_do_not_participate_in_tag_routing(self):
+        self.update({"servers": [prior.server(str(i)) for i in range(5)] +
+                     [prior.server("SYNTHETIC_HIDDEN", hidden=True), prior.server("SYNTHETIC_NO_MOD", api_port=None)]})
+        hidden_id = self.group["servers"][5]["server_id"]
+        first_id = self.group["servers"][0]["server_id"]
+        tags = {server["server_id"]: "B" + "01234ABCDEFGHJKMNPQRSTVWXYZ"[i]
+                for i, server in enumerate(self.group["servers"][:5])}
+        tags[hidden_id] = "HH"
+        def tag(sid):
+            return tags.get(sid, "ZZ")
+        with patch.object(commands, "tag_for_server", tag):
+            lines = self.execute(arguments="HH1234")
+        self.assertIn("绑定码无效或已过期", str(lines))
+        self.assertNotIn("SYNTHETIC_HIDDEN", str(lines))
+        self.assertNotIn("SYNTHETIC_NO_MOD", str(lines))
+        self.assertEqual(self.peers, {})
+        with patch.object(commands, "tag_for_server", tag):
+            lines = self.execute(arguments=tags[first_id] + "1234")
+        self.assertEqual(lines, ["✅ 绑定成功！", "游戏ID：Player_A", "消息：绑定成功"])
+        self.assertEqual(set(self.peers), {first_id})
+        self.assertEqual(self.peer(0).calls, ["handshake", "validate", "reserve", "finalize"])
+        self.assertEqual(self.peer(5).calls, [])
+
+    def test_no_mod_server_reports_configuration_problem(self):
+        self.update({"servers": [prior.server("one", api_port=None)]})
         lines = self.execute(arguments="123456")
-        self.assertIn("-s", str(lines))
-        self.assertNotIn("peer", self.dependencies)
+        self.assertIn("当前群没有可访问的模组服务器", str(lines))
+        self.assertNotIn("至多探测4服", str(lines))
+        self.assertEqual(self.peers, {})
+
+    def test_prefixed_alias_binds_explicit_server_and_replies_with_many_servers(self):
+        self.update({"servers": [prior.server("one")] + [prior.server(str(i)) for i in range(1, 6)]})
+        event = prior.Event("@SyntheticBot /绑定 123456 -s one", message_id=self.event.message_id)
+        # Exercise alias -> runtime reply -> real service/policy -> synthetic SQL.
+        prior.module("debounce").reset()
+        class Activation:
+            @staticmethod
+            def status():
+                return {"state": "active", "selection": dict(prior.SELECTION), "environments": [{"environment_id": ENV, "platform": "qq_official"}]}
+            @staticmethod
+            def accepts(value): return core.event_scope(value, prior.SELECTION) is not None
+        class Sender:
+            def __init__(self, incoming, scope, record): self.incoming, self.record = incoming, record
+            async def text(self, value):
+                self.record["calls"] += 1
+                self.incoming.sent.append(value)
+        runtime = prior.runtime_module.OfficialRuntime(self.root / "runtime", Activation(), sender=Sender)
+        self.addCleanup(runtime.store.close)
+        runtime.store, runtime.binding_commands = self.groups, self.commands
+        async def handle(incoming):
+            await runtime.handle(incoming)
+            if False: yield None
+        pattern, alias = binding_alias(handle)
+        self.assertIsNotNone(re.fullmatch(pattern, event.message_str))
+        async def invoke():
+            _ = [item async for item in alias(None, event)]
+        asyncio.run(invoke())
+        self.assertEqual(self.operation()["state"], "COMMITTED")
+        self.assertEqual(self.operation()["followup"]["token_finalize"]["state"], "CONSUMED")
+        self.assertEqual(len(event.sent), 1)
+        self.assertEqual(event.sent[0], "✅ 绑定成功！\n游戏ID：Player_A\n消息：绑定成功")
+        self.assertNotIn("官方绑定结果", event.sent[0])
+        self.assertNotIn("第 1/1 页", event.sent[0])
+        self.assertNotIn("123456", event.sent[0])
+        self.assertEqual(self.peer().calls, ["handshake", "validate", "reserve", "finalize"])
+        self.assertEqual(len(self.peers), 1)
 
     def test_incomplete_capabilities_block_all_mutations(self):
         self.peer().capability = False
         self.execute()
         self.assertIsNone(self.operation())
         self.assertEqual(self.peer().calls, ["handshake"])
+
+    def test_handshake_timeout_reports_api_stage_and_does_not_submit_binding(self):
+        import test_official_transport as wire
+        connection = wire.Connection(response_error=TimeoutError("SYNTHETIC_PRIVATE"))
+        def peer_factory(target, token_source, guard):
+            client = wire.transport.V2ModClient(target, connection_factory=lambda *_: connection)
+            return wire.transport.V2TokenPeer(client, lambda: wire.CREDENTIAL, revalidate=guard)
+        self.host.peer_factory = peer_factory
+        with self.assertLogs(wire.transport.LOGGER, level="WARNING"):
+            lines = self.execute()
+        self.assertIn("模组 API 响应超时", " ".join(lines))
+        self.assertIn("本次尚未提交绑定", " ".join(lines))
+        self.assertIn("capabilities/response_timeout", " ".join(lines))
+        self.assertNotIn("官方中心暂不可用", " ".join(lines))
+        self.assertNotIn("SYNTHETIC_PRIVATE", " ".join(lines))
+        self.assertIsNone(self.operation())
+        self.assertEqual(len(connection.requests), 1)
+        self.assertEqual(connection.requests[0][0][0], "GET")
+
+    def test_handshake_database_failure_is_distinct_from_network_timeout(self):
+        import test_official_transport as wire
+        payload = wire.envelope(code="DB_UNAVAILABLE", success=False)
+        payload["data"] = {"protocol_version": 2}
+        response = wire.Response(payload, status=503)
+        connection = wire.Connection(response)
+        self.host.peer_factory = lambda target, source, guard: wire.transport.V2TokenPeer(
+            wire.transport.V2ModClient(target, connection_factory=lambda *_: connection), lambda: wire.CREDENTIAL, revalidate=guard)
+        with self.assertLogs(wire.transport.LOGGER, level="WARNING"):
+            lines = self.execute()
+        self.assertIn("模组已响应", " ".join(lines))
+        self.assertIn("capabilities/business", " ".join(lines))
+        self.assertNotIn("响应超时", " ".join(lines))
+        self.assertIsNone(self.operation())
+
+    def test_capability_mode_mismatch_reports_diagnostic_and_does_not_submit_binding(self):
+        import test_official_transport as wire
+        payload = wire.capability("local")
+        payload["data"]["scope"] = {"protocol_version": 2, "environment_id": ENV,
+                                    "group_id": GROUP, "server_id": self.group["servers"][0]["server_id"]}
+        response = wire.Response(payload)
+        connection = wire.Connection(response)
+        self.host.peer_factory = lambda target, source, guard: wire.transport.V2TokenPeer(
+            wire.transport.V2ModClient(target, connection_factory=lambda *_: connection),
+            lambda: wire.CREDENTIAL, revalidate=guard)
+        with self.assertLogs(wire.transport.LOGGER, level="WARNING"):
+            lines = self.execute()
+        text = " ".join(lines)
+        self.assertIn("机器人与模组", text)
+        self.assertIn("本次尚未提交绑定", text)
+        self.assertIn("capabilities/capability_mismatch", text)
+        self.assertIn("storage_mode", text)
+        self.assertIsNone(self.operation())
+        self.assertEqual(len(connection.requests), 1)
 
     def test_missing_card_does_not_fall_back_to_username_or_create_binding(self):
         self.execute(event=replace(self.event, nickname=""))
@@ -239,7 +417,7 @@ class CommandIntegrationTests(unittest.TestCase):
         operation = self.operation(event, "unbind_game")
         self.assertEqual(operation["state"], "COMMITTED")
         self.assertEqual(operation["intent"]["targets"], [{"game_key": "player_a", "expected_revision": "1"}])
-        self.assertIn("COMMITTED", str(lines))
+        self.assertEqual(lines, ["✅ 解绑成功！", "游戏ID：Player_A", "消息：解绑成功"])
         self.assertEqual(self.peer().calls, before + ["handshake"])
 
     def test_other_member_cannot_unbind_or_inspect_owners_operation(self):
@@ -280,7 +458,7 @@ class CommandIntegrationTests(unittest.TestCase):
         operation = self.operation(event, "unbind_user")
         self.assertEqual(operation["state"], "PREPARED")
         lines = self.execute("operation", operation["operation_id"] + " retry", replace(event, message_id="SYNTHETIC_RETRY"))
-        self.assertIn("COMMITTED", str(lines))
+        self.assertEqual(lines, ["✅ 解绑成功！", "游戏ID：Player_A", "消息：解绑成功"])
         self.assertEqual(self.operation(event, "unbind_user")["effects"][0]["revision"], "2")
 
     def test_prepared_unbind_can_be_cancelled_without_touching_binding_or_mod(self):
@@ -291,7 +469,7 @@ class CommandIntegrationTests(unittest.TestCase):
         operation = self.operation(event, "unbind_user")
         before = list(self.peer().calls)
         lines = self.execute("operation", operation["operation_id"] + " cancel", replace(event, message_id="SYNTHETIC_CANCEL"))
-        self.assertIn("ABORTED", str(lines))
+        self.assertEqual(lines, ["已取消操作。"])
         self.assertEqual(self.center.active_snapshot(ENV, GROUP, USER)[0]["revision"], "1")
         self.assertEqual(self.peer().calls, before)
 
@@ -319,8 +497,7 @@ class CommandIntegrationTests(unittest.TestCase):
         operation = self.operation()
         self.peer().finalize_unknown = False
         lines = self.execute("operation", operation["operation_id"][:8] + " retry")
-        self.assertIn("验证码确认：CONSUMED", str(lines))
-        self.assertIn("白名单 PENDING", str(lines))
+        self.assertEqual(lines, ["✅ 绑定成功！", "游戏ID：Player_A", "消息：绑定成功"])
         self.assertEqual(self.peer().calls.count("reserve"), 1)
         self.assertEqual(self.center.active_snapshot(ENV, GROUP, USER)[0]["revision"], "1")
 
@@ -365,7 +542,9 @@ class CommandIntegrationTests(unittest.TestCase):
 
     def test_public_hidden_target_is_not_probed_but_remains_a_fixed_sync_target(self):
         self.update({"servers": self.group["servers"] + [prior.server("hidden", hidden=True)]})
-        self.execute(arguments="123456")
+        tags = self.tag_map()
+        with patch.object(commands, "tag_for_server", tags.get):
+            self.execute(arguments=tags[self.group["servers"][0]["server_id"]] + "1234")
         self.assertEqual(len(self.operation()["intent"]["target_server_ids"]), 2)
         self.assertEqual(self.peer(1).calls, [])
 
@@ -465,14 +644,15 @@ class RuntimeIngressTests(unittest.IsolatedAsyncioTestCase):
         calls = []
         def execute(scope, command, arguments):
             calls.append(command)
-            return "Synthetic result", ["中心 COMMITTED；白名单 PENDING"]
+            return "", ["✅ 绑定成功！", "游戏ID：Player_A", "消息：绑定成功"]
         runtime.binding_commands = SimpleNamespace(execute=execute)
         event = prior.Event("/mc bind 123456 -s one")
         await runtime.handle(event)
         await runtime.handle(event)
         self.assertEqual(calls, ["bind"])
         self.assertEqual(len(event.sent), 1)
-        self.assertIn("PENDING", event.sent[0][1])
+        self.assertEqual(event.sent[0][1], "✅ 绑定成功！\n游戏ID：Player_A\n消息：绑定成功")
+        self.assertNotIn("第 1/1 页", event.sent[0][1])
         self.assertNotIn("123456", event.sent[0][1])
         self.assertFalse(runtime.state(ENV)["binding_ready"])
 
@@ -498,3 +678,56 @@ class RuntimeIngressTests(unittest.IsolatedAsyncioTestCase):
         _ = [item async for item in namespace["bind_command"](None, old)]
         # 两个平台都支持显式选服，OneBot 不再丢弃 -s。
         self.assertEqual(calls, ["/mc bind 123456 -s one", "/mc bind 123456 -s one"])
+
+    async def test_binding_alias_with_display_mention_preserves_arguments(self):
+        calls = []
+        async def handle(event):
+            calls.append(event.message_str)
+            if False: yield None
+        pattern, alias = binding_alias(handle)
+        for platform in ("qq_official", "qq_official_webhook", "aiocqhttp"):
+            for text in ("@SyntheticBot /绑定 123456 -s one", "  /绑定 123456 -s one  ", "绑定123456 -s one"):
+                with self.subTest(platform=platform, text=text):
+                    self.assertIsNotNone(re.fullmatch(pattern, text))
+                    _ = [item async for item in alias(None, prior.Event(text, platform=platform))]
+                    self.assertEqual(calls[-1], "/mc bind 123456 -s one")
+            for text in ("@SyntheticBot /绑定 K7M2QX -s one", "/绑定 h2k7m2 -s one", "绑定K7M2QX"):
+                with self.subTest(platform=platform, text=text):
+                    self.assertIsNotNone(re.fullmatch(pattern, text))
+                    _ = [item async for item in alias(None, prior.Event(text, platform=platform))]
+                    self.assertTrue(calls[-1].startswith("/mc bind "))
+                    self.assertIn(calls[-1].split()[2], ("K7M2QX", "h2k7m2"))
+        for text in ("/绑定帮助", "/绑定状态", "/bindcheck", "/bindhelp", "聊天里提到 /绑定 123456"):
+            self.assertIsNone(re.fullmatch(pattern, text))
+
+    async def test_malformed_binding_alias_reaches_usage_validation(self):
+        calls = []
+        async def handle(event):
+            calls.append(event.message_str)
+            if False: yield None
+        pattern, alias = binding_alias(handle)
+        for text in ("/绑定 1234567", "/绑定 ABCU12", "/绑定 123456 -s", "/绑定 -s one"):
+            self.assertIsNotNone(re.fullmatch(pattern, text))
+            _ = [item async for item in alias(None, prior.Event(text))]
+        self.assertEqual(calls, ["/mc bind 1234567", "/mc bind ABCU12", "/mc bind 123456 -s", "/mc bind -s one"])
+
+    async def test_display_mention_never_bypasses_activation_or_wakeup(self):
+        calls = []
+        async def handle(event):
+            calls.append(event.message_str)
+            if False: yield None
+        _, alias = binding_alias(handle)
+        event = prior.Event("@SyntheticBot /绑定 123456 -s one")
+        event.is_at_or_wake_command = False
+        event.plain_result = lambda text: text
+        replies = [item async for item in alias(None, event)]
+        self.assertEqual(len(replies), 1)
+        self.assertIn("请用 QQ 的 @ 功能", replies[0])
+        self.assertNotIn("123456", replies[0])
+        self.assertNotIn("SyntheticBot", replies[0])
+        onebot = prior.Event("@SyntheticBot /绑定 123456 -s one", platform="aiocqhttp")
+        onebot.is_at_or_wake_command = False
+        self.assertEqual([item async for item in alias(None, onebot)], [])
+        _, inactive = binding_alias(handle, accepts=lambda _: False)
+        _ = [item async for item in inactive(None, prior.Event("@SyntheticBot /绑定 123456 -s one"))]
+        self.assertEqual(calls, [])

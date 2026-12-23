@@ -11,19 +11,27 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import http.client
 import json
+import logging
 import math
 import re
+import socket
 import ssl
+from threading import Lock
 import time
 from urllib.parse import urlencode
 
 from .official_core import OfficialError, identifier, uuid_value
+from .official_binding_code import normalize as normalize_code
 from .official_bindings import BindingError, GAME_RE, MAX_EFFECTS, MAX_JSON_BYTES, _json, _revision
 from .official_binding_service import BindingScope
 from .official_protocol import MESSAGES
 
 
 PREFIX = "/api/v2/binding/"
+try:
+    from astrbot.api import logger as LOGGER
+except Exception:
+    LOGGER = logging.getLogger(__name__)
 COMMON = {"protocol_version", "environment_id", "group_id", "server_id"}
 DOMAIN = re.compile(r"(?=.{1,253}$)[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?\Z")
 ENDPOINTS = {
@@ -43,9 +51,37 @@ ENDPOINTS = {
 
 class TransportError(BindingError):
     def __init__(self, code, category, *, may_have_executed=False):
-        super().__init__(code, MESSAGES.get(code, MESSAGES["STORAGE_ERROR"]))
+        message = MESSAGES.get(code, MESSAGES["STORAGE_ERROR"])
+        if not may_have_executed:
+            message = {
+                "connect_timeout": "连接模组 API 超时，请管理员检查服务器地址、API 端口和端口映射。",
+                "response_timeout": "等待模组 API 响应超时，请管理员查看游戏服务器日志和数据库连接延迟。",
+                "request_timeout": "向模组 API 发送请求超时，请管理员检查连接。",
+                "dns_failed": "无法解析模组 API 地址，请管理员检查服务器地址。",
+                "connection_refused": "模组 API 拒绝连接，请管理员检查模组是否启动及 API 端口映射。",
+                "tls_failed": "模组 API 的 TLS 连接失败，请管理员检查协议和证书。",
+                "connection_lost": "模组 API 连接中断，请管理员检查游戏服务器和端口映射。",
+                "incomplete_http_response": "模组 API 响应未完整传输，请管理员检查游戏服 API 线程和中间代理连接。",
+                "invalid_http_response": "收到的内容不是有效模组 API 响应，请管理员检查 API 端口是否被代理或其它服务占用。",
+                "network_io_error": "读取模组 API 时发生网络 I/O 错误，请管理员检查连接和服务器负载。",
+                "connect_failed": "未能连接模组 API，请管理员检查服务器地址和 API 端口。",
+                "request_unknown": "未能读取模组 API 响应，请管理员查看游戏服务器日志。",
+                "rate_limited": "模组 API 请求过于频繁，请稍后再试。",
+                "capability_mismatch": "机器人与模组的官方绑定模式或协议不一致，请管理员核对两端设置。",
+                "http_auth": "模组 API 身份验证失败，请管理员自行核对两端的 API 令牌。",
+            }.get(category, message)
+            if category == "business":
+                message = {
+                    "DB_UNAVAILABLE": "模组已响应，但报告官方服务不可用（DB_UNAVAILABLE），请管理员查看游戏服务器的数据库及请求负载日志。",
+                    "SCHEMA_MISMATCH": "模组的官方数据库结构校验未通过，请管理员查看游戏服务器日志。",
+                    "NOT_SUPPORTED": "模组的官方绑定能力尚未就绪，请管理员查看游戏服务器中的官方状态。",
+                }.get(code, message)
+        super().__init__(code, message)
         self.category = category
         self.may_have_executed = may_have_executed
+        self.endpoint = None
+        self.stage = None
+        self.fields = ()
 
 
 @dataclass(frozen=True)
@@ -118,9 +154,8 @@ def _fields(endpoint, request):
     for name in ("user_id", "target_user_id"):
         if name in request:
             identifier(request[name])
-    if "token_code" in request and (not isinstance(request["token_code"], str)
-                                      or not re.fullmatch(r"[0-9]{6}", request["token_code"])):
-        raise BindingError("INVALID_INPUT", "验证码必须为六位数字。")
+    if "token_code" in request and normalize_code(request["token_code"]) is None:
+        raise BindingError("INVALID_INPUT", "验证码必须为六位绑定码。")
     for name in ("game_id", "game_key"):
         if name in request and (not isinstance(request[name], str) or not GAME_RE.fullmatch(request[name])
                                   or (name == "game_key" and request[name] != request[name].lower())):
@@ -184,16 +219,92 @@ def _fields(endpoint, request):
     return method, mutation, request
 
 
+class FailureLogThrottle:
+    """Suppress repeated background recovery warnings while keeping first/new failures.
+
+    State is keyed by target and failure signature, so maintenance on one server
+    does not hide another server's failures or a changed error category. A
+    successful request clears that target's state. The table is bounded to avoid
+    unbounded growth if server configurations keep changing.
+    """
+    def __init__(self, intervals=(300, 900, 1800, 3600, 10800, 21600, 43200, 86400), *,
+                 max_entries=512):
+        if (not isinstance(intervals, tuple) or not intervals
+                or any(isinstance(value, bool) or not isinstance(value, (int, float))
+                       or not math.isfinite(value) or value <= 0 for value in intervals)
+                or type(max_entries) is not int or max_entries < 1):
+            raise ValueError("Explicit positive throttle intervals required")
+        self.intervals, self.max_entries = intervals, max_entries
+        self._lock, self._entries = Lock(), {}
+
+    def allow(self, key, signature, now):
+        """Return (emit, suppressed_count) for this failure at monotonic time now."""
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None or entry[0] != signature:
+                self._store(key, (signature, now, 1, 0))
+                return True, 0
+            _, logged_at, emitted, suppressed = entry
+            interval = self.intervals[min(emitted - 1, len(self.intervals) - 1)]
+            if now - logged_at >= interval:
+                self._store(key, (signature, now, emitted + 1, 0))
+                return True, suppressed
+            self._entries[key] = (signature, logged_at, emitted, suppressed + 1)
+            return False, 0
+
+    def succeeded(self, key):
+        with self._lock:
+            self._entries.pop(key, None)
+
+    def _store(self, key, entry):
+        self._entries.pop(key, None)
+        self._entries[key] = entry
+        while len(self._entries) > self.max_entries:
+            self._entries.pop(next(iter(self._entries)))
+
+
 class V2ModClient:
     """A client pins one target. Token is passed per call and is never retained."""
     def __init__(self, target, *, connection_factory=network_connection, total_timeout=8,
-                 connect_timeout=2, clock=time.monotonic):
+                 connect_timeout=2, clock=time.monotonic, failure_log=None):
         if (not isinstance(target, ModTarget) or not callable(connection_factory)
                 or any(isinstance(n, bool) or not isinstance(n, (int, float)) or not math.isfinite(n) or n <= 0
-                       for n in (total_timeout, connect_timeout)) or total_timeout > 30):
+                       for n in (total_timeout, connect_timeout)) or total_timeout > 30
+                or (failure_log is not None
+                    and (not callable(getattr(failure_log, "allow", None))
+                         or not callable(getattr(failure_log, "succeeded", None))))):
             raise ValueError("Explicit V2 target and bounded timeout required")
         self.target, self.connection_factory = target, connection_factory
         self.total_timeout, self.connect_timeout, self.clock = total_timeout, min(connect_timeout, total_timeout), clock
+        self.failure_log = failure_log
+
+    def _failure_key(self):
+        scope = self.target.scope
+        return (scope.environment_id, scope.group_id, scope.server_id,
+                self.target.host, self.target.port)
+
+    def _log_failure(self, endpoint, stage, code, category, *, elapsed_ms=None, fields=None):
+        fields = tuple(fields or ())
+        signature = (endpoint, stage, code, category, fields)
+        key = self._failure_key()
+        suppressed = 0
+        if self.failure_log is not None:
+            emit, suppressed = self.failure_log.allow(key, signature, self.clock())
+            if not emit:
+                return
+        details = ""
+        if fields:
+            details += " fields=" + ",".join(fields)
+        if elapsed_ms is not None:
+            details += " elapsed_ms=%d" % elapsed_ms
+        if suppressed:
+            details += " suppressed=%d" % suppressed
+        LOGGER.warning("QQ 官方模组请求失败: endpoint=%s stage=%s code=%s category=%s%s",
+                       endpoint, stage, code, category, details)
+
+    def _record_success(self):
+        if self.failure_log is not None:
+            self.failure_log.succeeded(self._failure_key())
 
     def _remaining(self, deadline, connection, opened_sock=None):
         remaining = deadline - self.clock()
@@ -215,7 +326,17 @@ class V2ModClient:
         if method == "GET":
             path += "?" + urlencode(data)
         connection, response, dispatched = None, None, False
+        started, stage = time.monotonic(), "connect"
         deadline = self.clock() + self.total_timeout
+        def diagnose(error):
+            # Only fixed route names/codes leave this boundary. Never log the
+            # target, URL query, body, identifiers, token or exception text.
+            error.endpoint = "operations/result" if endpoint.startswith("operations/") else endpoint
+            error.stage = stage
+            self._log_failure(error.endpoint, stage, error.code, error.category,
+                              elapsed_ms=max(0, round((time.monotonic() - started) * 1000)),
+                              fields=getattr(error, "fields", ()))
+            return error
         try:
             if revalidate is not None:
                 revalidate()
@@ -228,10 +349,12 @@ class V2ModClient:
             self._remaining(deadline, connection, opened_sock)
             if revalidate is not None:
                 revalidate()
+            stage = "send"
             dispatched = True
             connection.request(method, path, body=encoded if method == "POST" else None,
                 headers={"Authorization": "Bearer " + token, "Content-Type": "application/json",
                          "Accept": "application/json", "Connection": "close"})
+            stage = "response"
             self._remaining(deadline, connection)
             response = connection.getresponse()
             status = response.status
@@ -247,10 +370,15 @@ class V2ModClient:
                 raise TransportError("RESULT_UNKNOWN" if mutation else "LIMIT_EXCEEDED", "response_size",
                                      may_have_executed=mutation)
             raw = bytearray()
-            while len(raw) <= MAX_JSON_BYTES:
+            stage = "read"
+            # A complete Content-Length response may close its socket inside
+            # read1(). Check EOF before touching that saved socket again.
+            while len(raw) <= MAX_JSON_BYTES and not response.isclosed():
                 self._remaining(deadline, connection, opened_sock)
                 # read1 permits deadline checks between available socket chunks.
                 chunk = response.read1(min(65536, MAX_JSON_BYTES + 1 - len(raw)))
+                if self.clock() >= deadline:
+                    raise TimeoutError
                 if not chunk:
                     break
                 raw.extend(chunk)
@@ -270,17 +398,36 @@ class V2ModClient:
             result = self._envelope(endpoint, status, payload, mutation)
             if "operation_id" in request and result.get("operation_id") != request["operation_id"]:
                 raise TransportError("SCOPE_MISMATCH", "operation_id", may_have_executed=mutation)
+            self._record_success()
             return result
-        except TransportError:
+        except TransportError as error:
+            diagnose(error)
             raise
         except BindingError:
             raise
         except OfficialError:
             raise TransportError("INVALID_INPUT", "local_validation") from None
-        except Exception:
-            raise TransportError("RESULT_UNKNOWN" if mutation and dispatched else "DB_UNAVAILABLE",
-                                 "request_unknown" if dispatched else "connect_failed",
-                                 may_have_executed=mutation and dispatched) from None
+        except Exception as error:
+            if isinstance(error, TimeoutError):
+                category = "connect_timeout" if stage == "connect" else "request_timeout" if stage == "send" else "response_timeout"
+            elif isinstance(error, socket.gaierror):
+                category = "dns_failed"
+            elif isinstance(error, ssl.SSLError):
+                category = "tls_failed"
+            elif isinstance(error, ConnectionRefusedError):
+                category = "connection_refused"
+            elif isinstance(error, (ConnectionError, http.client.RemoteDisconnected)):
+                category = "connection_lost"
+            elif isinstance(error, http.client.IncompleteRead):
+                category = "incomplete_http_response"
+            elif isinstance(error, http.client.HTTPException):
+                category = "invalid_http_response"
+            elif isinstance(error, OSError):
+                category = "network_io_error"
+            else:
+                category = "request_unknown" if dispatched else "connect_failed"
+            raise diagnose(TransportError("RESULT_UNKNOWN" if mutation and dispatched else "DB_UNAVAILABLE",
+                                          category, may_have_executed=mutation and dispatched)) from None
         finally:
             if response is not None:
                 try:
@@ -350,14 +497,43 @@ class V2ModClient:
         data = self.request("capabilities", {}, token=token, revalidate=revalidate)
         required = {"protocol_version", "scope", "storage_type", "storage_mode", "schema_version", "game_key_rule",
                     "multi_account", "operation_results", "revision_sync", "authority"}
-        if (not required <= set(data) <= required | {"token_reservation_query"}
-                or ("token_reservation_query" in data and type(data["token_reservation_query"]) is not bool)
-                or data["storage_type"] != "qq_official" or data["storage_mode"] != storage_mode
-                or type(data["schema_version"]) is not int or data["schema_version"] != 1
-                or data["game_key_rule"] != "ascii_lower"
-                or data["authority"] != ("local" if storage_mode == "local" else "center")
-                or any(data[field] is not True for field in ("multi_account", "operation_results", "revision_sync"))):
-            raise TransportError("SCHEMA_MISMATCH", "capability_mismatch")
+        optional = {"token_reservation_query"}
+        mismatches = []
+        keys = set(data)
+        if not required <= keys:
+            mismatches.append("missing_fields")
+        if keys - required - optional:
+            mismatches.append("unexpected_fields")
+        if "token_reservation_query" in data and type(data["token_reservation_query"]) is not bool:
+            mismatches.append("token_reservation_query_type")
+        if data.get("storage_type") != "qq_official":
+            mismatches.append("storage_type")
+        # hybrid 与 remote 都是中心库权威；插件只区分 local 与 center，
+        # 模组可以在中心库下自行选择是否保留本地镜像，不应因此拒绝握手。
+        expected_authority = "local" if storage_mode == "local" else "center"
+        reported_mode = data.get("storage_mode")
+        if (reported_mode not in ("hybrid", "remote", "local")
+                or (reported_mode == "local") != (storage_mode == "local")):
+            mismatches.append("storage_mode")
+        if type(data.get("schema_version")) is not int or data.get("schema_version") != 1:
+            mismatches.append("schema_version")
+        if data.get("game_key_rule") != "ascii_lower":
+            mismatches.append("game_key_rule")
+        if data.get("authority") != expected_authority:
+            mismatches.append("authority")
+        for field in ("multi_account", "operation_results", "revision_sync"):
+            if data.get(field) is not True:
+                mismatches.append(field)
+        if mismatches:
+            # Field names only: never log capability values, scope identifiers,
+            # endpoint details, or credentials from either side.
+            self._log_failure("capabilities", "validate", "SCHEMA_MISMATCH",
+                              "capability_mismatch", fields=mismatches)
+            error = TransportError("SCHEMA_MISMATCH", "capability_mismatch")
+            error.endpoint = "capabilities"
+            error.stage = "validate"
+            error.fields = tuple(mismatches)
+            raise error
         return data
 
 

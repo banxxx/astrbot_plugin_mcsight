@@ -7,9 +7,16 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import logging
 import re
 
 from .official_core import OfficialError, identifier, uuid_value
+
+
+try:
+    from astrbot.api import logger as LOGGER
+except Exception:
+    LOGGER = logging.getLogger(__name__)
 
 
 GAME_RE = re.compile(r"^[A-Za-z0-9_]{1,16}$")
@@ -21,6 +28,9 @@ MAX_JSON_BYTES = 1024 * 1024
 TERMINAL = {"COMMITTED", "REJECTED", "ABORTED"}
 DELIVERY_PARTS = ("mirror", "whitelist", "online")
 DELIVERY_STATES = {"PENDING", "APPLIED", "SUPERSEDED", "FAILED", "CONFLICT"}
+# Recovery starts responsive for short hiccups, then backs off to hours so a
+# maintenance window (minutes to a full day) does not hammer an offline server.
+DEFER_DELAYS = (2, 10, 30, 60, 300, 600, 1200, 1800, 3600, 10800, 21600)
 
 
 class BindingError(OfficialError):
@@ -144,9 +154,15 @@ class OfficialBindings:
             raise
         except Exception as error:
             self._quiet(connection, "rollback")
+            errno = error.args[0] if error.args else None
+            if type(errno) is not int:
+                errno = None
+            # 只记录异常类名与数字错误码，便于定位连接/表结构/权限问题；
+            # 不记录异常正文，避免带出连接串或凭据。
+            LOGGER.warning("QQ 官方中心事务失败: error=%s errno=%s committing=%s",
+                           type(error).__name__, errno, committing)
             if committing:
                 raise BindingError("RESULT_UNKNOWN", "中心提交结果待确认；请查询同一操作编号，不要重新发起。") from None
-            errno = error.args[0] if error.args else None
             if type(error).__name__ == "IntegrityError" or errno in (1062, 1213, 1205, 9007):
                 raise BindingError("CONFLICT", "中心操作存在并发冲突；请查询同一操作后恢复。") from None
             if errno in (1054, 1146):
@@ -1038,7 +1054,7 @@ class OfficialBindings:
             if expected_attempts is not None and int(followup.get("attempts", 0)) != expected_attempts:
                 return self._public_operation(row)
             attempt = min(int(followup.get("attempts", 0)) + 1, MAX_REVISION)
-            seconds = (2, 10, 30, 60, 300)[min(attempt - 1, 4)]
+            seconds = DEFER_DELAYS[min(attempt - 1, len(DEFER_DELAYS) - 1)]
             following = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).strftime("%Y-%m-%d %H:%M:%S.%f")
             followup["attempts"] = str(attempt)
             cursor.execute(self._sql(

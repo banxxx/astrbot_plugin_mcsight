@@ -150,9 +150,9 @@ OFFICIAL_STEPS = [
 
 SECTIONS_OFFICIAL_BIND = [
     _sec(ACCENT, "绑定", [
-        _row(_runs(("/绑定 ", ACCENT), ("<6位数字> [-s 服务器名]", DIM)),
-             pills=["/bind <6位数字>"],
-             desc=_plain("绑定码 5 分钟内有效；取码账号须满足本群昵称规则（括号 / 等于 / 包含 / 模板）")),
+        _row(_runs(("/绑定 ", ACCENT), ("<6位绑定码> [-s 服务器名]", DIM)),
+             pills=["/bind <绑定码>"],
+             desc=_plain("绑定码 5 分钟内有效，前 2 位自动定位服务器；取码账号须满足本群昵称规则")),
     ]),
     _sec(ACCENT, "解绑", [
         _row(_runs(("/解绑 ", ACCENT), ("[游戏名|all] [-s 服务器名]", DIM)),

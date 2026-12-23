@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import unittest
+from unittest import mock
 
 import test_official_bindings as prior
 
@@ -49,6 +50,10 @@ class Connection:
         self.cur = cursor or Cursor()
         self.commits = self.rollbacks = self.begins = 0
         self.closed, self.commit_error = False, commit_error
+        self.pings = 0
+    def ping(self, reconnect=False):
+        assert reconnect is False
+        self.pings += 1
     def cursor(self): return self.cur
     def begin(self): self.begins += 1
     def commit(self):
@@ -69,6 +74,51 @@ class CenterAdapterTests(unittest.TestCase):
             action()
         self.assertEqual(error.exception.code, code)
         self.assertNotIn("SYNTHETIC_PRIVATE", str(error.exception))
+
+    def tidb_metadata(self):
+        value = deepcopy(FIXTURE["metadata"])
+        # TiDB declares information_schema.STATISTICS.NON_UNIQUE as varchar(1).
+        for row in value["indexes"]:
+            row["non_unique"] = str(row["non_unique"])
+        return value
+
+    def test_tidb_string_index_metadata_passes_checked_warehouse(self):
+        for tuples in (True, False):
+            row = FIXTURE["operations"][3]["row"]
+            connection = Connection(Cursor(metadata=self.tidb_metadata(), operation=row, tuples=tuples))
+            store = center.CheckedOfficialBindings(lambda: connection)
+            result = store.get_operation(prior.ENV, prior.OP_A, group_id=prior.GROUP)
+            self.assertEqual(result["state"], "COMMITTED")
+            self.assertEqual(connection.commits, 1)
+
+    def test_schema_accepts_digit_string_index_positions(self):
+        value = self.tidb_metadata()
+        for row in value["indexes"]:
+            row["seq_in_index"] = str(row["seq_in_index"])
+        center.validate_schema(**value)
+
+    def test_schema_rejects_malformed_or_overflowing_index_integers(self):
+        for field in ("non_unique", "seq_in_index"):
+            for wrong in (None, True, False, 1.5, 1.0, 18446744073709551616,
+                          "", "-1", "+1", " 1", "1 ", "1.0", "1e0", "\u0661",
+                          "9223372036854775808", "18446744073709551616"):
+                with self.subTest(field=field, wrong=wrong):
+                    value = self.tidb_metadata()
+                    value["indexes"][0][field] = wrong
+                    self.assertCode("SCHEMA_MISMATCH", lambda: center.validate_schema(**value))
+
+    def test_tidb_metadata_still_rejects_index_drift(self):
+        for change in (
+            lambda m: m["indexes"][0].update(non_unique="1"),
+            lambda m: m["indexes"][0].update(non_unique="2"),
+            lambda m: m["indexes"][0].update(seq_in_index="0"),
+            lambda m: m["indexes"][0].update(sub_part=8),
+            lambda m: m["indexes"][0].update(column_name="qq"),
+            lambda m: m["indexes"].pop(),
+            lambda m: m["indexes"].append(dict(table_name=center.TABLES[0], index_name="bad_unique_user",
+                non_unique="0", seq_in_index="1", column_name="qq", sub_part=None))):
+            value = self.tidb_metadata(); change(value)
+            self.assertCode("SCHEMA_MISMATCH", lambda: center.validate_schema(**value))
 
     def test_shared_schema_and_canonical_bytes_match_fixture(self):
         self.assertEqual(center.schema_spec(), FIXTURE["schema_spec"])
@@ -183,6 +233,26 @@ class CenterAdapterTests(unittest.TestCase):
         self.assertCode("RESULT_UNKNOWN", lambda: store.get_operation(prior.ENV, prior.OP_A, group_id=prior.GROUP))
         self.assertEqual(connection.commits, 1)
 
+    def test_checked_warehouse_caches_successful_preflight_for_short_ttl(self):
+        row = FIXTURE["operations"][3]["row"]
+        connection = Connection(Cursor(operation=row))
+        store = center.CheckedOfficialBindings(lambda: connection)
+        store.get_operation(prior.ENV, prior.OP_A, group_id=prior.GROUP)
+        first = list(connection.cur.statements)
+        connection.cur.statements.clear()
+        store.get_operation(prior.ENV, prior.OP_A, group_id=prior.GROUP)
+        second = list(connection.cur.statements)
+        self.assertTrue(any(sql == center.SESSION_SQL for sql, _ in first))
+        self.assertTrue(any(sql == center.SESSION_SQL for sql, _ in second) is False)
+        self.assertTrue(all(not sql.startswith("EXPLAIN ") for sql, _ in second))
+        self.assertTrue(any("FROM bindings_qqofficial_ops" in sql for sql, _ in second))
+        # 失败不进入缓存：新 store 首次核验失败后仍会继续拒绝。
+        bad = Connection(Cursor(metadata=deepcopy(FIXTURE["metadata"])))
+        bad.cur.metadata["tables"].pop()
+        failed = center.CheckedOfficialBindings(lambda: bad)
+        self.assertCode("SCHEMA_MISMATCH", lambda: failed.get_operation(prior.ENV, prior.OP_A, group_id=prior.GROUP))
+        self.assertCode("SCHEMA_MISMATCH", lambda: failed.get_operation(prior.ENV, prior.OP_A, group_id=prior.GROUP))
+
     def test_factory_does_not_read_settings_while_inactive(self):
         def forbidden(): raise AssertionError("must not read any settings")
         factory = center.OfficialMySQLFactory(forbidden, lambda: False, connect_once=forbidden)
@@ -196,7 +266,14 @@ class CenterAdapterTests(unittest.TestCase):
         self.assertIs(factory(), connection)
         self.assertEqual(len(calls), 1)
         options = calls[0]
-        self.assertEqual([options[k] for k in ("connect_timeout", "read_timeout", "write_timeout")], [5, 5, 5])
+        self.assertEqual([options[k] for k in ("connect_timeout", "read_timeout", "write_timeout")],
+                         [center.CONNECT_TIMEOUT, center.CONNECT_IO_TIMEOUT, center.CONNECT_IO_TIMEOUT])
+        self.assertLessEqual(center.CONNECT_TIMEOUT, 5)
+        self.assertLessEqual(center.CONNECT_IO_TIMEOUT, 5)
+        self.assertGreaterEqual(center.QUERY_TIMEOUT, 10)
+        self.assertEqual(connection._read_timeout, center.QUERY_TIMEOUT)
+        self.assertEqual(connection._write_timeout, center.QUERY_TIMEOUT)
+        self.assertGreaterEqual(center.CONNECT_ATTEMPTS, 3)
         self.assertTrue(options["ssl_verify_cert"] and options["ssl_verify_identity"])
         self.assertFalse(options["autocommit"] or options["local_infile"])
         self.assertEqual(connection.cur.statements, [("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ", ())])
@@ -221,16 +298,125 @@ class CenterAdapterTests(unittest.TestCase):
         def fail(**options):
             calls.append(True)
             raise RuntimeError(1045, "SYNTHETIC_PRIVATE_PASSWORD")
-        self.assertCode("UNAUTHORIZED", center.OfficialMySQLFactory(settings, lambda: True, connect_once=fail))
+        with self.assertLogs(center.LOGGER, level="WARNING") as logs:
+            self.assertCode("UNAUTHORIZED", center.OfficialMySQLFactory(settings, lambda: True, connect_once=fail))
         self.assertEqual(len(calls), 1)
+        joined = "\n".join(logs.output)
+        self.assertIn("host=db.example.invalid port=4000 database=synthetic_official", joined)
+        self.assertIn("error=RuntimeError errno=1045", joined)
+        self.assertIn("reason=other", joined)
+        self.assertNotIn("SYNTHETIC_PRIVATE_PASSWORD", joined)
+
+    def test_connection_failure_reason_is_classified_without_leaking_address(self):
+        for detail, reason in (("Can't connect to MySQL server on 'SYNTHETIC_HOST' ([Errno 111] Connection refused)", "refused"),
+                               ("Can't connect to MySQL server on 'SYNTHETIC_HOST' (timed out)", "timeout"),
+                               ("SSL: CERTIFICATE_VERIFY_FAILED SYNTHETIC_HOST", "tls"),
+                               ("Lost connection to MySQL server during query SYNTHETIC_HOST", "connection_lost")):
+            calls = []
+            def fail(**options):
+                calls.append(True)
+                raise RuntimeError(2003, detail)
+            with mock.patch.object(center.time, "sleep", lambda *_: None):
+                with self.assertLogs(center.LOGGER, level="WARNING") as logs:
+                    self.assertCode("DB_UNAVAILABLE", center.OfficialMySQLFactory(settings, lambda: True, connect_once=fail))
+            self.assertEqual(len(calls), center.CONNECT_ATTEMPTS)
+            joined = "\n".join(logs.output)
+            self.assertIn("reason=" + reason, joined)
+            self.assertIn("host=db.example.invalid", joined)
+            self.assertNotIn("SYNTHETIC_HOST", joined)
+
+    def test_factory_retries_transient_connect_failure_then_succeeds(self):
+        calls, delays, connection = [], [], Connection()
+        def connect(**options):
+            calls.append(options)
+            if len(calls) < 3:
+                raise RuntimeError(2003, "timed out")
+            return connection
+        factory = center.OfficialMySQLFactory(settings, lambda: True, connect_once=connect)
+        with mock.patch.object(center.time, "sleep", delays.append):
+            self.assertIs(factory(), connection)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(delays), 2)
+        self.assertFalse(connection.closed)
+
+    def test_factory_does_not_retry_non_transient_connect_failure(self):
+        calls = []
+        def fail(**options):
+            calls.append(True)
+            raise RuntimeError(1045, "denied")
+        with mock.patch.object(center.time, "sleep", lambda *_: self.fail("must not sleep")):
+            self.assertCode("UNAUTHORIZED", center.OfficialMySQLFactory(settings, lambda: True, connect_once=fail))
+        self.assertEqual(len(calls), 1)
+
+    def test_factory_reuses_idle_connection_without_new_tcp_connect(self):
+        connections, connects = [], []
+        def connect(**options):
+            connects.append(options)
+            connection = Connection()
+            connections.append(connection)
+            return connection
+        factory = center.OfficialMySQLFactory(settings, lambda: True)
+        with mock.patch("pymysql.connect", connect):
+            first = factory()
+            first.commit()
+            first.close()
+            second = factory()
+            second.rollback()
+            second.close()
+        self.assertEqual(len(connects), 1)
+        self.assertEqual(len(connections), 1)
+        self.assertEqual(connections[0].pings, 0)
+        self.assertFalse(connections[0].closed)
+
+    def test_shared_pool_reuses_connection_across_factory_instances(self):
+        connects, connections = [], []
+        def connect(**options):
+            connects.append(options)
+            connection = Connection()
+            connections.append(connection)
+            return connection
+        pool = center._ConnectionPool()
+        with mock.patch("pymysql.connect", connect):
+            first_factory = center.OfficialMySQLFactory(settings, lambda: True, pool=pool)
+            first = first_factory()
+            first.commit()
+            first.close()
+            second_factory = center.OfficialMySQLFactory(settings, lambda: True, pool=pool)
+            second = second_factory()
+            second.close()
+        self.assertEqual(len(connects), 1)
+        self.assertEqual(len(connections), 1)
+        self.assertFalse(connections[0].closed)
+        pool.close_all()
+        self.assertTrue(connections[0].closed)
+
+    def test_factory_discards_broken_connection_and_opens_new_one(self):
+        connections, connects = [], []
+        def connect(**options):
+            connects.append(options)
+            connection = Connection()
+            connections.append(connection)
+            return connection
+        factory = center.OfficialMySQLFactory(settings, lambda: True)
+        with mock.patch("pymysql.connect", connect):
+            first = factory()
+            first._connection.commit_error = True
+            with self.assertRaises(TimeoutError):
+                first.commit()
+            first.close()
+            second = factory()
+            second.close()
+        self.assertEqual(len(connects), 2)
+        self.assertTrue(connections[0].closed)
+        self.assertFalse(connections[1].closed)
 
     def test_manual_ddl_matches_contract_and_never_touches_old_table(self):
         sql = (ROOT / "sql" / "qq_official_v1.sql").read_text(encoding="utf-8")
         fence = chr(96) * 3
         contract = (ROOT / "docs" / "QQ_OFFICIAL_IMPLEMENTATION_CONTRACT.md").read_text(encoding="utf-8")
         section = contract.split("## 附录 C：", 1)[1].split(fence + "sql\n", 1)[1].split(fence, 1)[0]
-        self.assertTrue(sql.endswith(section))
-        self.assertEqual(re.findall(r"^CREATE TABLE (\w+)", sql, re.M), list(center.TABLES))
+        self.assertTrue(sql.replace("IF NOT EXISTS ", "").endswith(section))
+        self.assertEqual(re.findall(r"^CREATE TABLE IF NOT EXISTS (\w+)", sql, re.M), list(center.TABLES))
         self.assertFalse(re.search(r"^(?:USE|ALTER|DROP|DELETE|INSERT|UPDATE)\b", sql, re.M | re.I))
 
 

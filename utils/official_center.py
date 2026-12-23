@@ -3,12 +3,38 @@
 Only the owner may supply settings. Nothing searches environment variables,
 option files, the old OneBot pool, user profiles, or a default database.
 """
+import logging
 import re
+import threading
+import time
 
 from .official_bindings import BindingError, OfficialBindings
 
 
+try:
+    from astrbot.api import logger as LOGGER
+except Exception:
+    LOGGER = logging.getLogger(__name__)
+
+
 TABLES = ("bindings_qqofficial", "bindings_qqofficial_ops")
+# TiDB Serverless 跨境 TCP 建连偶发丢包/超时：单次 TCP 尝试用较短超时，
+# 在建连阶段做有限重试；业务 SQL 本身仍不重放。查询超时单独放宽，避免
+# 首次 SET SESSION / 事务查询被误判为 2013。
+CONNECT_TIMEOUT = 4
+# PyMySQL 的 connect_timeout 只限制 TCP connect，TLS/握手/初始化命令使用
+# read/write_timeout。握手阶段先收紧，避免一次丢包把命令拖到 15 秒；建连
+# 成功后再把业务查询超时放宽到 QUERY_TIMEOUT。
+CONNECT_IO_TIMEOUT = 5
+QUERY_TIMEOUT = 15
+CONNECT_ATTEMPTS = 5
+CONNECT_RETRY_DELAYS = (0.5, 1.0, 1.0, 2.0)
+MAX_IDLE_CONNECTIONS = 4
+MAX_POOL_KEYS = 4
+IDLE_PING_AFTER = 2.0
+WAIT_FOR_IDLE_TIMEOUT = 5.0
+PREFLIGHT_TTL = 60.0
+TRANSIENT_CONNECT_ERRNOS = {1040, 2002, 2003, 2006, 2013}
 SESSION_SQL = ("SELECT @@SESSION.sql_mode AS sql_mode, @@SESSION.time_zone AS time_zone,"
                " @@SESSION.character_set_connection AS character_set_connection")
 TABLE_SQL = ("SELECT TABLE_NAME AS table_name, TABLE_TYPE AS table_type, ENGINE AS engine,"
@@ -62,6 +88,56 @@ def schema_spec():
             "ix_official_actor": [False, ["environment_id", "group_id", "actor_id", "created_at"]]})}
 
 
+def _error_reason(error):
+    """Classify connector failures without logging addresses or credentials."""
+    text = " ".join(str(arg) for arg in error.args[1:]).lower()
+    if any(word in text for word in ("ssl", "certificate", "tls")):
+        return "tls"
+    if "timed out" in text or "timeout" in text:
+        return "timeout"
+    if "refused" in text:
+        return "refused"
+    if ("unknown mysql server host" in text or "name or service not known" in text
+            or "getaddrinfo" in text or "nodename" in text):
+        return "dns"
+    if "lost connection" in text:
+        return "connection_lost"
+    if "access denied" in text:
+        return "auth"
+    if "unknown database" in text:
+        return "unknown_database"
+    if "too many connections" in text:
+        return "too_many_connections"
+    if "can't connect" in text:
+        return "connect_failed"
+    return "other"
+
+
+def _error_errno(error):
+    value = error.args[0] if error.args else None
+    return value if type(value) is int else None
+
+
+def _transient_connect_error(error):
+    errno = _error_errno(error)
+    if errno in TRANSIENT_CONNECT_ERRNOS:
+        return True
+    return errno is None and isinstance(error, (TimeoutError, ConnectionError, OSError))
+
+
+def _metadata_integer(value):
+    """TiDB NON_UNIQUE is varchar(1); accept decimal integers without coercion."""
+    if type(value) is int:
+        number = value
+    elif isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+        number = int(value)
+    else:
+        raise ValueError
+    if not 0 <= number <= 9223372036854775807:
+        raise ValueError
+    return number
+
+
 def validate_schema(tables, columns, indexes, session):
     """Validate metadata only; no binding or operation rows are read here."""
     try:
@@ -97,11 +173,12 @@ def validate_schema(tables, columns, indexes, session):
         grouped = {name: {} for name in TABLES}
         for row in indexes:
             table, name = row["table_name"], row["index_name"]
-            if table not in grouped or row["sub_part"] is not None or row["non_unique"] not in (0, 1):
+            non_unique = _metadata_integer(row["non_unique"])
+            seq = _metadata_integer(row["seq_in_index"])
+            if table not in grouped or row["sub_part"] is not None or non_unique not in (0, 1):
                 raise ValueError
-            unique, parts = grouped[table].setdefault(name, [row["non_unique"] == 0, {}])
-            seq = row["seq_in_index"]
-            if (unique != (row["non_unique"] == 0) or seq in parts or seq < 1
+            unique, parts = grouped[table].setdefault(name, [non_unique == 0, {}])
+            if (unique != (non_unique == 0) or seq in parts or seq < 1
                     or row["column_name"] not in seen[table]):
                 raise ValueError
             parts[seq] = row["column_name"]
@@ -161,21 +238,297 @@ def inspect_center(cursor, *, write_access=True):
             cursor.fetchall()
 
 
-class OfficialMySQLFactory:
-    """Fresh, single-host PyMySQL connection; no pool/reconnect/option file.
+class _ReusableConnection:
+    """Return the underlying PyMySQL connection to the factory on close()."""
+    def __init__(self, factory, connection, key=None):
+        self._factory = factory
+        self._connection = connection
+        self._key = key
+        self._closed = False
+        self._broken = False
 
-    settings_provider is invoked only by an active runtime. Tests must inject
-    connect_once; a missing dependency or any connector error is sanitized.
+    def cursor(self):
+        return self._connection.cursor()
+
+    def begin(self):
+        try:
+            begin = getattr(self._connection, "begin", None)
+            if callable(begin):
+                return begin()
+            cursor = self._connection.cursor()
+            try:
+                cursor.execute("BEGIN")
+            finally:
+                OfficialBindings._quiet(cursor, "close")
+        except Exception:
+            self._broken = True
+            raise
+
+    def commit(self):
+        try:
+            return self._connection.commit()
+        except Exception:
+            self._broken = True
+            raise
+
+    def rollback(self):
+        try:
+            return self._connection.rollback()
+        except Exception:
+            self._broken = True
+            raise
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self._broken:
+            self._factory._discard(self._connection, self._key)
+        else:
+            self._factory._release(self._connection, self._key)
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+
+class _ConnectionPool:
+    """Bounded idle connection pool keyed by full connection settings.
+
+    Production shares one pool across events and the recovery loop, so the
+    cross-border TLS connection is reused instead of rebuilt for every command.
+    Each factory instance owns a private pool in tests or injected-connector use.
     """
-    def __init__(self, settings_provider, active_guard, *, connect_once=None):
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._idle = {}
+        self._busy = {}
+        self._announced = set()
+
+    @staticmethod
+    def _ping(connection):
+        old_read = getattr(connection, "_read_timeout", None)
+        old_write = getattr(connection, "_write_timeout", None)
+        try:
+            try:
+                connection._read_timeout = CONNECT_IO_TIMEOUT
+                connection._write_timeout = CONNECT_IO_TIMEOUT
+            except Exception:
+                pass
+            connection.ping(reconnect=False)
+        finally:
+            try:
+                if old_read is not None:
+                    connection._read_timeout = old_read
+                if old_write is not None:
+                    connection._write_timeout = old_write
+            except Exception:
+                pass
+
+    def take(self, key):
+        now = time.monotonic()
+        while True:
+            with self._cond:
+                entries = self._idle.get(key)
+                if not entries:
+                    return None
+                connection, released_at = entries.pop()
+                if not entries:
+                    self._idle.pop(key, None)
+            try:
+                # 刚释放的连接立即可用；空闲较久才 ping，避免每个事务多一次跨境往返。
+                if now - released_at > IDLE_PING_AFTER:
+                    self._ping(connection)
+                return connection
+            except Exception:
+                OfficialBindings._quiet(connection, "close")
+
+    def wait_take(self, key, timeout):
+        """Wait briefly for an in-use pooled connection instead of opening a
+        second flaky cross-border connection."""
+        deadline = time.monotonic() + timeout
+        while True:
+            connection = self.take(key)
+            if connection is not None:
+                return connection
+            with self._cond:
+                if self._busy.get(key, 0) <= 0:
+                    return None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._cond.wait(remaining)
+
+    def mark_busy(self, key):
+        with self._cond:
+            self._busy[key] = self._busy.get(key, 0) + 1
+
+    def _mark_free_locked(self, key):
+        count = self._busy.get(key, 0) - 1
+        if count > 0:
+            self._busy[key] = count
+        else:
+            self._busy.pop(key, None)
+        self._cond.notify_all()
+
+    def mark_free(self, key):
+        with self._cond:
+            self._mark_free_locked(key)
+
+    def release(self, key, connection):
+        evicted = []
+        with self._cond:
+            entries = self._idle.get(key)
+            if entries is None:
+                if len(self._idle) >= MAX_POOL_KEYS:
+                    oldest = next(iter(self._idle))
+                    evicted = [item for item, _ in self._idle.pop(oldest)]
+                entries = []
+                self._idle[key] = entries
+            if len(entries) >= MAX_IDLE_CONNECTIONS:
+                keep = False
+            else:
+                entries.append((connection, time.monotonic()))
+                keep = True
+            self._mark_free_locked(key)
+        for old in evicted:
+            OfficialBindings._quiet(old, "close")
+        return keep
+
+    def announce(self, key):
+        with self._cond:
+            if key in self._announced:
+                return False
+            self._announced.add(key)
+            return True
+
+    def close_all(self):
+        with self._cond:
+            pending = [item for entries in self._idle.values() for item, _ in entries]
+            self._idle.clear()
+            self._busy.clear()
+            self._announced.clear()
+            self._cond.notify_all()
+        for connection in pending:
+            OfficialBindings._quiet(connection, "close")
+
+
+class _PreflightCache:
+    """Share successful schema/privilege preflight across short-lived sessions."""
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._until = {}
+
+    def ready(self, key):
+        with self._lock:
+            return time.monotonic() < self._until.get(key, 0.0)
+
+    def mark(self, key):
+        with self._lock:
+            self._until[key] = time.monotonic() + PREFLIGHT_TTL
+
+    def clear(self):
+        with self._lock:
+            self._until.clear()
+
+
+SHARED_CENTER_POOL = _ConnectionPool()
+SHARED_PREFLIGHT_CACHE = _PreflightCache()
+
+
+def close_shared_pool():
+    SHARED_CENTER_POOL.close_all()
+    SHARED_PREFLIGHT_CACHE.clear()
+
+
+class OfficialMySQLFactory:
+    """Single-host PyMySQL connections with bounded connect retry and reuse.
+
+    A failed TCP connect / initial session setup has not touched business data,
+    so it may be retried. Business transactions themselves are never replayed.
+    Tests inject connect_once; production shares one pool so commands and the
+    recovery loop keep one cross-border TLS connection warm.
+    """
+    def __init__(self, settings_provider, active_guard, *, connect_once=None, pool=None):
         if not callable(settings_provider) or not callable(active_guard):
             raise ValueError("Explicit settings provider and active guard required")
         self._settings = settings_provider
         self._active = active_guard
         self._connect = connect_once
+        self._shared = pool is not None
+        self._pool = pool if pool is not None else _ConnectionPool()
+
+    def _discard(self, connection, key=None):
+        OfficialBindings._quiet(connection, "close")
+        if key is not None:
+            try:
+                self._pool.mark_free(key)
+            except Exception:
+                pass
+
+    def _release(self, connection, key):
+        keep = False
+        if key is not None and (self._shared or self._active()):
+            try:
+                keep = self._pool.release(key, connection)
+            except Exception:
+                keep = False
+                try:
+                    self._pool.mark_free(key)
+                except Exception:
+                    pass
+        else:
+            if key is not None:
+                try:
+                    self._pool.mark_free(key)
+                except Exception:
+                    pass
+        if not keep:
+            OfficialBindings._quiet(connection, "close")
+
+    def _take_idle(self, key, wait=False):
+        connection = self._pool.take(key)
+        if connection is None and wait and self._shared:
+            connection = self._pool.wait_take(key, WAIT_FOR_IDLE_TIMEOUT)
+        return connection
+
+    def _reuse(self, connection, key):
+        if not self._active():
+            self._discard(connection)
+            raise BindingError("NOT_SUPPORTED", "当前实例未开放官方中心。")
+        self._pool.mark_busy(key)
+        return _ReusableConnection(self, connection, key)
+
+    @staticmethod
+    def _prepare(connection):
+        cursor = None
+        try:
+            cursor = connection.cursor()
+            cursor.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        finally:
+            OfficialBindings._quiet(cursor, "close")
+
+    @staticmethod
+    def _extend_query_timeouts(connection):
+        """连接握手完成后放宽业务 SQL 超时；不依赖公开 API 的失败不影响使用。"""
+        try:
+            connection._read_timeout = QUERY_TIMEOUT
+            connection._write_timeout = QUERY_TIMEOUT
+        except Exception:
+            pass
+
+    def _open(self, values):
+        connect = self._connect
+        if connect is None:
+            import pymysql
+            connect = pymysql.connect
+        return connect(**values, charset="utf8mb4", autocommit=False,
+            connect_timeout=CONNECT_TIMEOUT, read_timeout=CONNECT_IO_TIMEOUT,
+            write_timeout=CONNECT_IO_TIMEOUT, local_infile=False,
+            ssl_verify_cert=True, ssl_verify_identity=True,
+            sql_mode="STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION", init_command="SET time_zone = '+00:00'")
 
     def __call__(self):
-        connection = None
+        values = None
         try:
             if not self._active():
                 raise BindingError("NOT_SUPPORTED", "当前实例未开放官方中心。")
@@ -190,33 +543,62 @@ class OfficialMySQLFactory:
             if any(not isinstance(values[key], str) or not values[key] or "\0" in values[key]
                    for key in ("user", "password", "ssl_ca")):
                 raise ValueError
-            connect = self._connect
-            if connect is None:
-                import pymysql
-                connect = pymysql.connect
-            if not self._active():
-                raise BindingError("NOT_SUPPORTED", "当前实例未开放官方中心。")
-            connection = connect(**values, charset="utf8mb4", autocommit=False,
-                connect_timeout=5, read_timeout=5, write_timeout=5, local_infile=False,
-                ssl_verify_cert=True, ssl_verify_identity=True,
-                sql_mode="STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION", init_command="SET time_zone = '+00:00'")
-            if not self._active():
-                raise BindingError("NOT_SUPPORTED", "当前实例未开放官方中心。")
-            cursor = None
-            try:
-                cursor = connection.cursor()
-                cursor.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            finally:
-                OfficialBindings._quiet(cursor, "close")
-            if not self._active():
-                raise BindingError("NOT_SUPPORTED", "当前实例未开放官方中心。")
-            return connection
+            use_pool = self._connect is None
+            key = tuple(values[name] for name in ("host", "port", "user", "password", "database", "ssl_ca"))
+            if use_pool:
+                reused = self._take_idle(key, wait=True)
+                if reused is not None:
+                    return self._reuse(reused, key)
+            for attempt in range(CONNECT_ATTEMPTS):
+                connection = None
+                try:
+                    if attempt > 0 and use_pool:
+                        # 重试前先看恢复循环/其它命令是否已归还健康连接；
+                        # 跨境链路上复用旧连接通常比重新握手可靠得多。
+                        reused = self._take_idle(key, wait=True)
+                        if reused is not None:
+                            return self._reuse(reused, key)
+                    if not self._active():
+                        raise BindingError("NOT_SUPPORTED", "当前实例未开放官方中心。")
+                    connection = self._open(values)
+                    self._extend_query_timeouts(connection)
+                    if not self._active():
+                        raise BindingError("NOT_SUPPORTED", "当前实例未开放官方中心。")
+                    self._prepare(connection)
+                    if not self._active():
+                        raise BindingError("NOT_SUPPORTED", "当前实例未开放官方中心。")
+                    if self._shared and self._pool.announce(key):
+                        LOGGER.info("QQ 官方中心数据库连接已建立: host=%s port=%s database=%s",
+                                    values["host"], values["port"], values["database"])
+                    if use_pool:
+                        self._pool.mark_busy(key)
+                        return _ReusableConnection(self, connection, key)
+                    return connection
+                except BindingError:
+                    if connection is not None:
+                        self._discard(connection)
+                    raise
+                except Exception as error:
+                    if connection is not None:
+                        self._discard(connection)
+                    if attempt + 1 >= CONNECT_ATTEMPTS or not _transient_connect_error(error):
+                        raise
+                    time.sleep(CONNECT_RETRY_DELAYS[min(attempt, len(CONNECT_RETRY_DELAYS) - 1)])
+            raise BindingError("DB_UNAVAILABLE", "官方中心连接未建立，暂停变更。")
         except BindingError:
-            OfficialBindings._quiet(connection, "close")
             raise
         except Exception as error:
-            OfficialBindings._quiet(connection, "close")
-            if error.args and error.args[0] in (1044, 1045, 1142, 1143):
+            errno = _error_errno(error)
+            host = values.get("host") if isinstance(values, dict) else None
+            port = values.get("port") if isinstance(values, dict) else None
+            database = values.get("database") if isinstance(values, dict) else None
+            LOGGER.warning("QQ 官方中心连接失败: host=%s port=%s database=%s error=%s errno=%s reason=%s",
+                           host if isinstance(host, str) else "-",
+                           port if type(port) is int else "-",
+                           database if isinstance(database, str) else "-",
+                           type(error).__name__, errno,
+                           _error_reason(error))
+            if errno in (1044, 1045, 1142, 1143):
                 raise BindingError("UNAUTHORIZED", "官方中心连接权限不足。") from None
             raise BindingError("DB_UNAVAILABLE", "官方中心连接未建立，暂停变更。") from None
 
@@ -227,15 +609,36 @@ class CheckedOfficialBindings(OfficialBindings):
     Kept separate from the SQLite-only synthetic warehouse and old OneBot pool.
     It never repairs a table, creates a schema, or transparently retries.
     """
-    def __init__(self, connection_factory):
+    def __init__(self, connection_factory, *, preflight_cache=None, preflight_key=None):
         super().__init__(connection_factory)
+        self._preflight_lock = threading.Lock()
+        self._preflight_until = 0.0
+        self._shared_preflight = preflight_cache if preflight_key is not None else None
+        self._preflight_key = preflight_key
 
     def _preflight(self, cursor):
+        # 跨境 TiDB 每次往返约 200ms；完整核验包含 10 条元数据/EXPLAIN 查询。
+        # 成功核验后在短 TTL 内复用结果，避免每个事务都重复支付这 10 次往返。
+        # 失败绝不缓存；TTL 过期后重新核验，表/权限变化仍会在业务 SQL 上 fail-closed。
+        if self._shared_preflight is not None:
+            if self._shared_preflight.ready(self._preflight_key):
+                return
+        elif time.monotonic() < self._preflight_until:
+            return
         try:
             inspect_center(cursor)
-        except BindingError:
+        except BindingError as error:
+            LOGGER.warning("QQ 官方中心结构核验失败: code=%s", error.code)
             raise
         except Exception as error:
+            errno = error.args[0] if error.args else None
+            LOGGER.warning("QQ 官方中心结构核验失败: error=%s errno=%s",
+                           type(error).__name__, errno if type(errno) is int else None)
             if error.args and error.args[0] in (1064, 1235):
                 raise BindingError("NOT_SUPPORTED", "中心不支持当前无写入核验方式，尚不能开放官方变更。") from None
             raise
+        if self._shared_preflight is not None:
+            self._shared_preflight.mark(self._preflight_key)
+        else:
+            with self._preflight_lock:
+                self._preflight_until = time.monotonic() + PREFLIGHT_TTL

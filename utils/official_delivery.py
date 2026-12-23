@@ -7,12 +7,17 @@ messages. Tests inject an entirely synthetic HTTP object; no live session is sta
 import asyncio
 import inspect
 import json
+import logging
 import math
 from urllib.parse import quote
 
 from .official_core import OfficialError, identifier
 
 
+try:
+    from astrbot.api import logger as LOGGER
+except Exception:
+    LOGGER = logging.getLogger(__name__)
 MAX_REPLY_BYTES = 512 * 1024
 METHOD_PATHS = {"post_group_message": "messages", "post_group_base64file": "files"}
 API_ORIGIN = "https://api.bot.qq.com"
@@ -25,25 +30,41 @@ class OfficialApiError(OfficialError):
         self.category,self.rejected=category,rejected
 
 
+def _failure(status,result,category,message,*,rejected=False):
+    # 只记录状态码与数字错误码，便于对照 QQ 开放平台文档；不记录响应正文。
+    err_code = result.get("err_code") if isinstance(result, dict) else None
+    code = result.get("code") if isinstance(result, dict) else None
+    LOGGER.warning("QQ 官方接口返回失败: status=%s err_code=%s code=%s category=%s",
+                   status, err_code if type(err_code) is int else "-",
+                   code if type(code) is int else "-", category)
+    raise OfficialApiError(category,message,rejected=rejected)
+
+
 def checked_response(status,result):
     if not isinstance(result,dict):
-        raise OfficialApiError("unknown","QQ 官方回执无效，结果待确认，本次不重发。")
+        _failure(status,None,"unknown","QQ 官方回执无效，结果待确认，本次不重发。")
     codes=[result[name] for name in ("err_code","code") if name in result]
     if any(type(code) is not int for code in codes):
-        raise OfficialApiError("unknown","QQ 官方错误码格式无效，结果待确认。")
+        _failure(status,result,"unknown","QQ 官方错误码格式无效，结果待确认。")
     code=next((code for code in codes if code),0)
     if status in (401,403) or code in (11241,11243,11251,11253,11254,11261,11262,11264,11265,11274,11275,11282):
-        raise OfficialApiError("unauthorized","QQ 官方接口未获授权，请核对应用资格、群授权和连接。",rejected=True)
+        _failure(status,result,"unauthorized","QQ 官方接口未获授权，请核对应用资格、群授权和连接。",rejected=True)
     if status==429 or code in (20028,304045,304049,304050,1100100,1100308):
-        raise OfficialApiError("limited","QQ 官方接口暂时限流，本次不自动重发。",rejected=True)
+        _failure(status,result,"limited","QQ 官方接口暂时限流，本次不自动重发。",rejected=True)
     if code in (304023,304024) or status in (201,202):
-        raise OfficialApiError("pending","QQ 官方消息已进入异步审核，结果待确认，本次不重发。")
-    if code in (304026,304027,40034005):
-        raise OfficialApiError("expired","QQ 官方被动回复窗口已结束，请发送新消息。",rejected=True)
+        _failure(status,result,"pending","QQ 官方消息已进入异步审核，结果待确认，本次不重发。")
+    if code in (304026,):
+        _failure(status,result,"rejected","QQ 官方接口认为回复的消息标识无效，请用新消息重试。",rejected=True)
+    if code in (304027,40034005):
+        _failure(status,result,"expired","QQ 官方被动回复窗口已结束，请发送新消息。",rejected=True)
+    if code == 304028:
+        _failure(status,result,"rejected","QQ 官方接口只允许回复 @机器人 的消息，请 @机器人 后重新发送。",rejected=True)
+    if code == 304025:
+        _failure(status,result,"rejected","QQ 官方接口拦截了本次消息，请调整内容后重试。",rejected=True)
     if code:
-        raise OfficialApiError("rejected","QQ 官方接口拒绝本次请求，请核对参数或应用能力。",rejected=True)
+        _failure(status,result,"rejected","QQ 官方接口拒绝本次请求，请核对参数或应用能力。",rejected=True)
     if status not in (200,201,202):
-        raise OfficialApiError("unknown","QQ 官方接口未确认结果，本次不自动重发。")
+        _failure(status,result,"unknown","QQ 官方接口未确认结果，本次不自动重发。")
     return result
 
 

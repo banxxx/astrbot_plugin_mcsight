@@ -2,6 +2,7 @@
 import sqlite3
 import json
 from copy import deepcopy
+from datetime import datetime, timezone
 from contextlib import contextmanager
 from pathlib import Path
 import tempfile
@@ -293,10 +294,14 @@ class CenterTransactionTests(unittest.TestCase):
     def test_center_unavailable_never_creates_fallback_data(self):
         def unavailable(): raise OSError("SYNTHETIC_PRIVATE_ENDPOINT")
         store = bindings_module.OfficialBindings(unavailable)
-        with self.assertRaises(bindings_module.BindingError) as caught:
-            store.abort(environment_id=ENV, group_id=GROUP, operation_id=OP_A)
+        with self.assertLogs(bindings_module.LOGGER, level="WARNING") as logs:
+            with self.assertRaises(bindings_module.BindingError) as caught:
+                store.abort(environment_id=ENV, group_id=GROUP, operation_id=OP_A)
         self.assertEqual(caught.exception.code, "DB_UNAVAILABLE")
         self.assertNotIn("SYNTHETIC_PRIVATE_ENDPOINT", str(caught.exception))
+        joined = "\n".join(logs.output)
+        self.assertIn("error=OSError errno=None", joined)
+        self.assertNotIn("SYNTHETIC_PRIVATE_ENDPOINT", joined)
         self.assertEqual([p.name for p in Path(self.temp.name).iterdir()], ["center.sqlite3"])
 
     @staticmethod
@@ -365,6 +370,29 @@ class CenterTransactionTests(unittest.TestCase):
         with self.assertRaises(bindings_module.BindingError): self.store.due_operations(ENV, limit=0)
         with self.assertRaises(bindings_module.BindingError):
             self.store.defer(environment_id=ENV, group_id=GROUP, operation_id="77777777-7777-4777-8777-777777777777")
+
+    def test_defer_backoff_grows_for_long_server_maintenance(self):
+        self.prepare()
+        self.store.reserve(environment_id=ENV, group_id=GROUP, operation_id=OP_A,
+                           reservation_id=RES_A, token_generation=TOKEN_A)
+        self.store.commit_bind(environment_id=ENV, group_id=GROUP, operation_id=OP_A, policy_revision="1")
+        expected = bindings_module.DEFER_DELAYS
+        self.assertEqual(expected[-1], 21600)
+        for index, seconds in enumerate(expected, 1):
+            before = datetime.now(timezone.utc)
+            result = self.store.defer(environment_id=ENV, group_id=GROUP, operation_id=OP_A)
+            after = datetime.now(timezone.utc)
+            self.assertEqual(result["followup"]["attempts"], str(index))
+            with self.db() as connection:
+                scheduled = connection.execute(
+                    "SELECT next_attempt_at FROM bindings_qqofficial_ops WHERE operation_id=?", (OP_A,)).fetchone()[0]
+            next_at = datetime.strptime(scheduled, "%Y-%m-%d %H:%M:%S.%f").replace(tzinfo=timezone.utc)
+            self.assertGreaterEqual((next_at - before).total_seconds(), seconds - 1)
+            self.assertLessEqual((next_at - after).total_seconds(), seconds + 1)
+        # Long outages stay capped at six hours instead of growing forever.
+        self.store.defer(environment_id=ENV, group_id=GROUP, operation_id=OP_A)
+        self.assertEqual(self.store.get_operation(ENV, OP_A, group_id=GROUP)["followup"]["attempts"],
+                         str(len(expected) + 1))
 
     def test_oversized_outbox_is_rejected_before_creating_operation(self):
         targets = [{"game_key": f"player_{i}", "expected_revision": "1"} for i in range(500)]

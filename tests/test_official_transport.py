@@ -2,6 +2,7 @@
 from copy import deepcopy
 from contextlib import contextmanager
 import json
+import http.client
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -38,6 +39,7 @@ class Response:
         self.length = str(len(self.raw)) if length is None else length
         self.read_error = read_error
     def getheader(self, key): return self.length if key == "Content-Length" else None
+    def isclosed(self): return self.closed
     def read1(self, size):
         if self.read_error: raise self.read_error
         chunk = self.raw[self.offset:self.offset + size]
@@ -184,6 +186,49 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(self.connection.requests, [])
         self.assertTrue(self.connection.closed)
 
+    def test_network_failure_categories_and_safe_diagnostics(self):
+        cases = ((Connection(connect_error=TimeoutError("SYNTHETIC_PRIVATE")), "connect", "connect_timeout"),
+                 (Connection(connect_error=ConnectionRefusedError("SYNTHETIC_PRIVATE")), "connect", "connection_refused"),
+                 (Connection(connect_error=transport.socket.gaierror("SYNTHETIC_PRIVATE")), "connect", "dns_failed"),
+                 (Connection(connect_error=transport.ssl.SSLError("SYNTHETIC_PRIVATE")), "connect", "tls_failed"),
+                 (Connection(response_error=TimeoutError("SYNTHETIC_PRIVATE")), "response", "response_timeout"),
+                 (Connection(Response(read_error=TimeoutError("SYNTHETIC_PRIVATE"))), "read", "response_timeout"),
+                 (Connection(response_error=http.client.IncompleteRead(b"SYNTHETIC_PRIVATE")),
+                  "response", "incomplete_http_response"),
+                 (Connection(response_error=http.client.BadStatusLine("SYNTHETIC_PRIVATE")),
+                  "response", "invalid_http_response"),
+                 (Connection(response_error=OSError("SYNTHETIC_PRIVATE")), "response", "network_io_error"))
+        for connection, stage, category in cases:
+            client = self.make(connection)
+            with self.subTest(category=category), self.assertLogs(transport.LOGGER, level="WARNING") as logs:
+                with self.assertRaises(transport.TransportError) as caught:
+                    client.handshake(token=CREDENTIAL)
+            error = caught.exception
+            self.assertEqual((error.endpoint, error.stage, error.category), ("capabilities", stage, category))
+            self.assertFalse(error.may_have_executed)
+            self.assertIn("模组 API", str(error))
+            self.assertNotIn("官方中心暂不可用", str(error))
+            output = " ".join(logs.output) + str(error)
+            for private in ("SYNTHETIC_PRIVATE", CREDENTIAL, GROUP, SERVER, "synthetic.example.invalid"):
+                self.assertNotIn(private, output)
+            self.assertIn("endpoint=capabilities", output)
+            self.assertIn("category=" + category, output)
+            self.assertEqual(len(self.factories), 1)
+
+    def test_operation_diagnostics_omit_identifier_and_unknown_writes_stay_unknown(self):
+        client = self.make(Connection(response_error=TimeoutError("SYNTHETIC_PRIVATE")))
+        with self.assertLogs(transport.LOGGER, level="WARNING") as logs:
+            with self.assertRaises(transport.TransportError):
+                client.request("operations/" + OP, {}, token=CREDENTIAL)
+        self.assertIn("endpoint=operations/result", " ".join(logs.output))
+        self.assertNotIn(OP, " ".join(logs.output))
+        client = self.make(Connection(response_error=TimeoutError()))
+        with self.assertRaises(transport.TransportError) as caught:
+            self.reserve(client)
+        self.assertEqual((caught.exception.code, caught.exception.may_have_executed), ("RESULT_UNKNOWN", True))
+        self.assertEqual(str(caught.exception), transport.MESSAGES["RESULT_UNKNOWN"])
+        self.assertEqual(len(self.factories), 1)
+
     def test_redirects_auth_and_rate_limit_never_follow_or_use_message_body(self):
         for status, expected in ((302, "RESULT_UNKNOWN"), (401, "UNAUTHORIZED"), (403, "UNAUTHORIZED"), (429, "DB_UNAVAILABLE")):
             client = self.make(Connection(Response(status=status, raw=b"SYNTHETIC_PRIVATE_BODY")))
@@ -252,9 +297,76 @@ class TransportTests(unittest.TestCase):
             client = self.make(Connection(Response(value)))
             with self.assertRaises(transport.TransportError) as caught: client.handshake(token=CREDENTIAL)
             self.assertEqual(caught.exception.code, "SCHEMA_MISMATCH")
-        for mode in ("remote", "local"):
-            client = self.make(Connection(Response(capability(mode))))
-            self.assertEqual(client.handshake(token=CREDENTIAL, storage_mode=mode)["storage_mode"], mode)
+        for expected, reported in (("hybrid", "hybrid"), ("hybrid", "remote"),
+                                   ("remote", "hybrid"), ("remote", "remote"), ("local", "local")):
+            client = self.make(Connection(Response(capability(reported))))
+            self.assertEqual(client.handshake(token=CREDENTIAL, storage_mode=expected)["storage_mode"], reported)
+        for expected, reported in (("local", "hybrid"), ("local", "remote"),
+                                   ("hybrid", "local"), ("remote", "local")):
+            client = self.make(Connection(Response(capability(reported))))
+            with self.assertRaises(transport.TransportError) as caught:
+                client.handshake(token=CREDENTIAL, storage_mode=expected)
+            self.assertEqual(caught.exception.code, "SCHEMA_MISMATCH")
+            self.assertEqual((caught.exception.endpoint, caught.exception.stage), ("capabilities", "validate"))
+            self.assertIn("storage_mode", caught.exception.fields)
+
+    def test_shared_failure_throttle_suppresses_repeats_and_resets_after_success(self):
+        now = [100.0]
+        throttle = transport.FailureLogThrottle(intervals=(5, 10))
+        connection = Connection(connect_error=ConnectionRefusedError("SYNTHETIC_PRIVATE"))
+        client = transport.V2ModClient(
+            transport.ModTarget(SCOPE, "synthetic.example.invalid", 8080),
+            connection_factory=lambda target, timeout: connection,
+            clock=lambda: now[0], failure_log=throttle)
+        with self.assertLogs(transport.LOGGER, level="WARNING") as logs:
+            for _ in range(3):
+                with self.assertRaises(transport.TransportError):
+                    client.handshake(token=CREDENTIAL)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("category=connection_refused", logs.output[0])
+        self.assertNotIn("suppressed=", logs.output[0])
+
+        now[0] += 5
+        with self.assertLogs(transport.LOGGER, level="WARNING") as logs:
+            with self.assertRaises(transport.TransportError):
+                client.handshake(token=CREDENTIAL)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("suppressed=2", logs.output[0])
+
+        # A successful request clears the throttle so the next outage is visible immediately.
+        connection.connect_error = None
+        connection.response = Response(capability())
+        client.handshake(token=CREDENTIAL)
+        connection.connect_error = ConnectionRefusedError("SYNTHETIC_PRIVATE")
+        with self.assertLogs(transport.LOGGER, level="WARNING") as logs:
+            with self.assertRaises(transport.TransportError):
+                client.handshake(token=CREDENTIAL)
+        self.assertEqual(len(logs.output), 1)
+        self.assertNotIn("suppressed=", logs.output[0])
+
+    def test_failure_throttle_logs_changed_signature_and_is_bounded(self):
+        throttle = transport.FailureLogThrottle(intervals=(60,), max_entries=2)
+        self.assertEqual(throttle.allow("a", ("connection_refused",), 0), (True, 0))
+        self.assertEqual(throttle.allow("a", ("connection_refused",), 1), (False, 0))
+        self.assertEqual(throttle.allow("a", ("connect_timeout",), 2), (True, 0))
+        self.assertEqual(throttle.allow("b", ("connection_refused",), 2), (True, 0))
+        self.assertEqual(throttle.allow("c", ("connection_refused",), 2), (True, 0))
+        self.assertLessEqual(len(throttle._entries), 2)
+
+    def test_capability_mismatch_log_names_field_without_logging_either_value(self):
+        client = self.make(Connection(Response(capability("local"))))
+        with self.assertLogs(transport.LOGGER, level="WARNING") as logs:
+            with self.assertRaises(transport.TransportError) as caught:
+                client.handshake(token=CREDENTIAL, storage_mode="hybrid")
+        self.assertEqual((caught.exception.code, caught.exception.category),
+                         ("SCHEMA_MISMATCH", "capability_mismatch"))
+        self.assertEqual((caught.exception.endpoint, caught.exception.stage), ("capabilities", "validate"))
+        self.assertEqual(caught.exception.fields, ("storage_mode", "authority"))
+        diagnostic = " ".join(logs.output)
+        self.assertIn("endpoint=capabilities", diagnostic)
+        self.assertIn("fields=storage_mode,authority", diagnostic)
+        self.assertNotIn("local", diagnostic)
+        self.assertNotIn("hybrid", diagnostic)
 
     def test_pending_operation_response_keeps_state_and_original_operation(self):
         data = envelope({"operation_id": OP, "state": "RESERVED"}, code="RESERVED", success=False)
@@ -276,6 +388,22 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(self.connection.requests, [])
         for timeout in (0, True, float("nan"), 100):
             with self.assertRaises(ValueError): self.make(total_timeout=timeout)
+
+    def test_deadline_is_checked_after_final_response_chunk(self):
+        now = iter((0, 0, 0, 0, 2))
+        response = Response(capability())
+        read1 = response.read1
+        def finish(size):
+            chunk = read1(size)
+            response.close()
+            return chunk
+        response.read1 = finish
+        client = self.make(Connection(response), clock=lambda: next(now), total_timeout=1)
+        with self.assertRaises(transport.TransportError) as caught:
+            client.handshake(token=CREDENTIAL)
+        self.assertEqual((caught.exception.category, caught.exception.stage), ("response_timeout", "read"))
+        self.assertFalse(caught.exception.may_have_executed)
+        self.assertEqual(len(self.connection.requests), 1)
 
     def test_target_rejects_url_credentials_paths_and_numeric_shorthand(self):
         for host, port in (("https://user:pass@host", 80), ("host/path", 80), ("127.1", 80), ("0x7f000001", 80), ("host", True), ("host", 70000)):

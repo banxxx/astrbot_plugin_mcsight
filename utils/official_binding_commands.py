@@ -12,23 +12,25 @@ from threading import RLock
 import time
 from uuid import UUID, uuid5
 
+from .official_binding_code import normalize as normalize_code, tag_for_server
 from .official_bindings import BindingError, GAME_RE, MAX_EFFECTS
 from .official_core import OfficialError, identifier
 from .official_protocol import MESSAGES
+from .official_transport import TransportError
 
 
 COMMANDS = frozenset({"bind", "unbind", "check", "operation"})
 NAMESPACE = UUID("19f72d93-52ca-4e50-9829-39295fc04968")
 USAGE = {
-    "bind": "用法：/mc bind <六位码> [-s 服务器名]；取码账号须满足当前群昵称规则。",
+    "bind": "用法：/mc bind <六位绑定码> [-s 服务器名]；取码账号须满足当前群昵称规则。",
     "unbind": "用法：/mc unbind [游戏名|all|@成员] [-s 服务器名]；不带参数解绑自己名下全部账号，管理员可用 user <官方用户标识>。",
     "check": "用法：/mc check [游戏名|user 官方标识|@成员] [-s 服务器名]；他人完整关联需要管理员权限。",
-    "operation": "用法：/mc operation <操作编号或至少8位前缀> [retry [原六位码]|cancel] [-s 服务器名]。",
+    "operation": "用法：/mc operation <操作编号或至少8位前缀> [retry [原绑定码]|cancel] [-s 服务器名]。",
 }
 
 
 def request_identity(event, action):
-    """The stable event origin and normalized action, never the six-digit code."""
+    """The stable event origin and normalized action, never the binding code."""
     origin = [event.environment_id, event.instance_id, "group", event.group_id,
               event.message_id, event.user_id, action]
     key = hashlib.sha256(json.dumps(origin, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
@@ -64,8 +66,13 @@ def parse(command, arguments,event=None):
             raise BindingError("INVALID_INPUT", USAGE[command])
         positionals.append(value)
         i += 1
-    if command == "bind" and (len(positionals) != 1 or not re.fullmatch(r"[0-9]{6}", positionals[0])):
-        raise BindingError("INVALID_INPUT", USAGE[command])
+    if command == "bind":
+        if len(positionals) != 1:
+            raise BindingError("INVALID_INPUT", USAGE[command])
+        code = normalize_code(positionals[0])
+        if code is None:
+            raise BindingError("INVALID_INPUT", USAGE[command])
+        positionals[0] = code
     if command in ("check","unbind"):
         target=mentioned_user(event,positionals)
         if target is not None: positionals=["user",target]
@@ -85,11 +92,17 @@ def parse(command, arguments,event=None):
                 identifier(positionals[1])
             elif not GAME_RE.fullmatch(positionals[1]):
                 raise BindingError("INVALID_INPUT", USAGE[command])
-    if command == "operation" and (len(positionals) not in (1, 2, 3)
-            or not re.fullmatch(r"[0-9a-f-]{8,36}", positionals[0])
-            or len(positionals) >= 2 and positionals[1] not in ("retry", "cancel")
-            or len(positionals) == 3 and (positionals[1]!="retry" or not re.fullmatch(r"[0-9]{6}",positionals[2]))):
-        raise BindingError("INVALID_INPUT", USAGE[command])
+    if command == "operation":
+        if (len(positionals) not in (1, 2, 3)
+                or not re.fullmatch(r"[0-9a-f-]{8,36}", positionals[0])
+                or len(positionals) >= 2 and positionals[1] not in ("retry", "cancel")
+                or len(positionals) == 3 and positionals[1] != "retry"):
+            raise BindingError("INVALID_INPUT", USAGE[command])
+        if len(positionals) == 3:
+            code = normalize_code(positionals[2])
+            if code is None:
+                raise BindingError("INVALID_INPUT", USAGE[command])
+            positionals[2] = code
     return positionals, server
 
 
@@ -152,9 +165,9 @@ class OfficialBindingCommands:
                     request = self._request(session, "bind")
                     request.update(user_id=event.user_id, token_code=words[0])
                     result = session.service(server).bind(session.scope(server), request)
-                    return "官方绑定结果", self._result(result)
+                    return "", self._result(result)
                 if command == "operation":
-                    return "官方操作状态", self._operation(session, words, selected)
+                    return "", self._operation(session, words, selected)
                 if selected=="all":
                     if command=="unbind" and words!=["all"]:
                         raise BindingError("INVALID_INPUT","跨服解绑请使用 /mc unbind all -s all；每服独立报告结果。")
@@ -172,24 +185,47 @@ class OfficialBindingCommands:
                             if hasattr(session,"use"): session.use(server)
                             lines.extend(self._check(session,server,words) if command=="check" else self._unbind(session,server,words))
                         except BindingError as error:
-                            lines.append(str(error)+"；此服未确认，其它服的确定结果保留。")
+                            lines.append("❌ " + server["name"] + "：" + str(error))
                         except Exception:
-                            lines.append("此服结果待确认；使用原操作编号查询，其它服结果保留。")
-                    return "逐服官方绑定结果",lines
+                            lines.append("❌ " + server["name"] + "：结果待确认，请查询原操作。")
+                    return "",lines
                 server = self._select(session, selected)
                 session.peer(server)  # Explicit capabilities gate even for center-only checks.
                 if hasattr(session,"use"): session.use(server)
                 if command == "check":
-                    return "官方绑定查询", self._check(session, server, words)
-                return "官方解绑结果", self._unbind(session, server, words)
+                    return "", self._check(session, server, words)
+                return "", self._unbind(session, server, words)
         except BindingError as error:
-            return "官方绑定服务", [str(error), "能力未就绪或结果未知时不会使用旧绑定流程。"]
+            return "", self._failure(command, error)
         except OfficialError:
-            return "官方绑定服务", [MESSAGES["INVALID_INPUT"]]
+            return "", ["❌ " + self._label(command), "错误：" + MESSAGES["INVALID_INPUT"]]
         except Exception:
             # Driver/transport exceptions may contain private connection material.
-            return "官方绑定服务", [MESSAGES["RESULT_UNKNOWN"],
-                "如已发起变更，请使用已有操作编号查询；不要重复提交。"]
+            return "", ["❌ " + self._label(command), "错误：" + MESSAGES["RESULT_UNKNOWN"]]
+
+    @staticmethod
+    def _label(command):
+        return {"bind": "绑定失败！", "unbind": "解绑失败", "check": "查询失败"}.get(command, "操作失败")
+
+    @classmethod
+    def _failure(cls, command, error):
+        if isinstance(error, TransportError) and error.endpoint == "capabilities":
+            diagnostic = "诊断：capabilities/" + error.category
+            if error.fields:
+                diagnostic += "（" + "、".join(error.fields) + "）"
+            lines = ["❌ " + cls._label(command), "错误：" + str(error)]
+            if command == "bind":
+                lines.append("本次尚未提交绑定。")
+            lines.append(diagnostic)
+            return lines
+        if error.code == "TOKEN_INVALID" and command == "bind":
+            return ["❌ 绑定码无效或已过期，请确认你输入的是游戏窗口内显示的6位绑定码（字母和数字）。",
+                    "如果绑定码已过期，请重新登录游戏获取新的绑定码。"]
+        if error.code in ("SERVER_REQUIRED", "INVALID_INPUT"):
+            lines = str(error).splitlines() or [""]
+            lines[0] = "❌ " + lines[0]
+            return lines
+        return ["❌ " + cls._label(command), "错误：" + str(error)]
 
     @staticmethod
     def _servers(session):
@@ -207,9 +243,19 @@ class OfficialBindingCommands:
             if len(matches) != 1:
                 raise BindingError("SCOPE_MISMATCH", "未找到当前身份可访问的模组服务器。")
             return matches[0]
+        if not servers:
+            raise BindingError("SERVER_REQUIRED", "当前群没有可访问的模组服务器，请联系管理员检查本群服务器和模组 API 端口。")
         if len(servers) != 1:
             raise BindingError("SERVER_REQUIRED", "请使用 -s <服务器名> 明确选择服务器。")
         return servers[0]
+
+    @staticmethod
+    def _bind_selection_required(servers, reason):
+        # Only public names from the caller's permission-filtered candidates.
+        # Never echo the transient code, addresses, IDs or connection settings.
+        return BindingError("SERVER_REQUIRED", reason +
+            "\n请指定游戏内显示绑定码的服务器：\n/绑定 <当前六位绑定码> -s <服务器名>" +
+            "\n可选服务器：" + "、".join(server["name"] for server in servers))
 
     def _locate(self, session, name, code):
         if name is not None:
@@ -217,13 +263,19 @@ class OfficialBindingCommands:
             session.peer(server)
             return server
         servers = self._servers(session)
-        if not servers or len(servers) > 4:
-            raise BindingError("SERVER_REQUIRED", "自动定位至多探测4服，请使用 -s 明确选服。")
-        if len(servers) == 1:
-            session.peer(servers[0])
-            return servers[0]
+        if not servers:
+            raise BindingError("SERVER_REQUIRED", "当前群没有可访问的模组服务器，请联系管理员检查本群服务器和模组 API 端口。")
+        # Hidden servers do not participate in tag routing or automatic validation.
+        auto = [server for server in servers if not server["hidden"]]
+        tag = code[:2]
+        candidates = [server for server in auto if tag_for_server(server["server_id"]) == tag]
+        if not candidates:
+            raise BindingError("TOKEN_INVALID", MESSAGES["TOKEN_INVALID"])
+        if len(candidates) == 1:
+            session.peer(candidates[0])
+            return candidates[0]
         found, uncertain, deadline = [], False, self.clock() + 40
-        for server in servers:
+        for server in candidates:
             if self.clock() >= deadline:
                 uncertain = True
                 break
@@ -238,7 +290,7 @@ class OfficialBindingCommands:
                 if error.code != "TOKEN_INVALID":
                     uncertain = True
         if uncertain or len(found) > 1:
-            raise BindingError("SERVER_REQUIRED", "部分服务器结果不明或存在多服命中，请使用 -s 明确选服。")
+            raise self._bind_selection_required(candidates, "同标签服务器结果不明或存在多服命中，需要指定取码服务器。")
         if not found:
             raise BindingError("TOKEN_INVALID", MESSAGES["TOKEN_INVALID"])
         return found[0]
@@ -264,19 +316,26 @@ class OfficialBindingCommands:
                 user=identifier(words[1])
                 if user!=session.event.user_id and level<3:
                     raise BindingError("UNAUTHORIZED","只有当前群管理员可以查看他人的完整账号关联。")
+                title = user + " 查询结果："
+                empty = "  ❌ 该账号未绑定"
             elif words:
                 game=words[-1]
                 rows,_=session.center.check(session.event.environment_id,session.event.group_id,game_id=game,limit=1)
-                if not rows: return [game+"：当前权威范围内没有有效绑定。"]
+                if not rows:
+                    return [game+" 查询结果：", "  ❌ 未绑定"]
                 row=rows[0]
-                lines=[row["game_id"]+"：已绑定 · 版本 "+str(row["revision"])]
-                if level>=3: lines.append("官方归属："+row["qq"])
-                elif row["qq"]==user: lines.append("此账号属于本人。")
+                lines=[game+" 查询结果："]
+                if level>=3: lines.append("  ✔️ 绑定的QQ："+row["qq"])
+                elif row["qq"]==user: lines.append("  ✔️ 已绑定（本人）")
+                else: lines.append("  ✔️ 已绑定")
                 return lines
-            rows = session.center.active_snapshot(session.event.environment_id, session.event.group_id,user)
+            else:
+                title = "绑定查询结果："
+                empty = "  ❌ 未绑定"
+            rows = session.center.active_snapshot(session.event.environment_id,session.event.group_id,user)
         if not rows:
-            return ["未找到目标用户在当前权威范围的有效绑定。"]
-        return [f"有效账号共 {len(rows)} 个："] + [f"{row['game_id']} · 版本 {row['revision']}" for row in rows]
+            return [title, empty]
+        return [title, "  ✔️ 绑定的游戏ID：" + ", ".join(row["game_id"] for row in rows)]
 
     def active_user_ids(self,event,arguments):
         words,selected=parse("check",arguments)
@@ -357,23 +416,62 @@ class OfficialBindingCommands:
         return self._result(method(session.scope(server), operation["operation_id"]))
 
     @staticmethod
-    def _result(result):
+    def _game_ids(operation):
+        effects = operation.get("effects") or []
+        ids = [effect.get("game_id") for effect in effects
+               if isinstance(effect, dict) and effect.get("game_id")]
+        if ids:
+            return ids
+        if operation.get("kind") == "bind":
+            game = (operation.get("intent") or {}).get("game_id")
+            if game:
+                return [game]
+        targets = (operation.get("intent") or {}).get("targets") or []
+        return [target.get("game_key") for target in targets
+                if isinstance(target, dict) and target.get("game_key")]
+
+    @classmethod
+    def _result(cls, result):
         code = result.get("code", "STORAGE_ERROR")
         operation = result.get("operation")
-        lines = [MESSAGES.get(code, MESSAGES["STORAGE_ERROR"])]
-        if result.get("operation_id"):
-            lines.append(f"操作编号：{result['operation_id']}")
-            lines.append(f"查询：/mc operation {result['operation_id']}")
-        if not operation:
+        if operation is None:
+            if code == "TOKEN_INVALID":
+                return ["❌ 绑定码无效或已过期，请确认你输入的是游戏窗口内显示的6位绑定码（字母和数字）。",
+                        "如果绑定码已过期，请重新登录游戏获取新的绑定码。"]
+            lines = ["❌ 操作失败", "错误：" + MESSAGES.get(code, MESSAGES["STORAGE_ERROR"])]
+            if result.get("operation_id") and code in ("RESULT_UNKNOWN", "STORAGE_ERROR"):
+                lines.append(f"查询：/mc operation {result['operation_id']}")
             return lines
-        lines.append(f"权威状态：{operation['state']}")
-        token = operation["followup"].get("token_finalize")
-        if token:
-            lines.append(f"验证码确认：{token['state']}")
-        for server, delivery in sorted(operation["followup"].get("delivery", {}).items()):
-            lines.append(f"目标 {server}：镜像 {delivery['mirror']}；白名单 {delivery['whitelist']}；在线限制 {delivery['online']}")
-        if result.get("followup_code"):
-            lines.append("后续确认：" + MESSAGES.get(result["followup_code"], MESSAGES["STORAGE_ERROR"]))
-        if operation["state"] not in ("COMMITTED", "REJECTED", "ABORTED"):
-            lines.append("结果尚未确定，请查询或重查原操作；不要据此重复取码提交。")
+        kind = operation.get("kind")
+        state = operation.get("state")
+        if state == "COMMITTED":
+            games = cls._game_ids(operation)
+            if kind == "bind":
+                lines = ["✅ 绑定成功！"]
+                if games:
+                    lines.append("游戏ID：" + games[0])
+                lines.append("消息：绑定成功")
+                return lines
+            if len(games) == 1:
+                return ["✅ 解绑成功！", "游戏ID：" + games[0], "消息：解绑成功"]
+            lines = ["✅ 解绑成功！"]
+            if games:
+                lines.append("已解绑的游戏ID：" + ", ".join(games))
+            return lines
+        if state in ("REJECTED", "ABORTED"):
+            if state == "ABORTED" and code == "OK":
+                return ["已取消操作。"]
+            reason = MESSAGES.get(code, MESSAGES["STORAGE_ERROR"])
+            if kind == "bind":
+                if code == "ALREADY_BOUND":
+                    game = (cls._game_ids(operation) or [""])[0]
+                    return [f"❌ 绑定失败！游戏ID「{game}」在本群已被绑定。",
+                            "请勿重复绑定，如需解绑请使用 /解绑 命令。"]
+                return ["❌ 绑定失败！", "错误：" + reason]
+            return ["❌ 解绑失败", "错误：" + reason]
+        op_id = result.get("operation_id") or operation.get("operation_id")
+        action = "绑定" if kind == "bind" else "解绑"
+        lines = [f"⏳ {action}操作处理中，请稍后查询。"]
+        if op_id:
+            lines.append(f"查询：/mc operation {op_id}")
         return lines
