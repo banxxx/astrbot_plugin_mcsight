@@ -7,17 +7,11 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
-import logging
 import re
 
+from astrbot.api import logger
+
 from .official_core import OfficialError, identifier, uuid_value
-
-
-try:
-    from astrbot.api import logger as LOGGER
-except Exception:
-    LOGGER = logging.getLogger(__name__)
-
 
 GAME_RE = re.compile(r"^[A-Za-z0-9_]{1,16}$")
 HEX_64 = re.compile(r"^[a-f0-9]{64}$")
@@ -159,7 +153,7 @@ class OfficialBindings:
                 errno = None
             # 只记录异常类名与数字错误码，便于定位连接/表结构/权限问题；
             # 不记录异常正文，避免带出连接串或凭据。
-            LOGGER.warning("QQ 官方中心事务失败: error=%s errno=%s committing=%s",
+            logger.warning("QQ 官方中心事务失败: error=%s errno=%s committing=%s",
                            type(error).__name__, errno, committing)
             if committing:
                 raise BindingError("RESULT_UNKNOWN", "中心提交结果待确认；请查询同一操作编号，不要重新发起。") from None

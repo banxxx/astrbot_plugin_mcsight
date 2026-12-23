@@ -11,7 +11,6 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import http.client
 import json
-import logging
 import math
 import re
 import socket
@@ -19,6 +18,8 @@ import ssl
 from threading import Lock
 import time
 from urllib.parse import urlencode
+
+from astrbot.api import logger
 
 from .official_core import OfficialError, identifier, uuid_value
 from .official_binding_code import normalize as normalize_code
@@ -28,10 +29,6 @@ from .official_protocol import MESSAGES
 
 
 PREFIX = "/api/v2/binding/"
-try:
-    from astrbot.api import logger as LOGGER
-except Exception:
-    LOGGER = logging.getLogger(__name__)
 COMMON = {"protocol_version", "environment_id", "group_id", "server_id"}
 DOMAIN = re.compile(r"(?=.{1,253}$)[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?\Z")
 ENDPOINTS = {
@@ -299,7 +296,7 @@ class V2ModClient:
             details += " elapsed_ms=%d" % elapsed_ms
         if suppressed:
             details += " suppressed=%d" % suppressed
-        LOGGER.warning("QQ 官方模组请求失败: endpoint=%s stage=%s code=%s category=%s%s",
+        logger.warning("QQ 官方模组请求失败: endpoint=%s stage=%s code=%s category=%s%s",
                        endpoint, stage, code, category, details)
 
     def _record_success(self):

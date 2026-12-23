@@ -200,7 +200,7 @@ class TransportTests(unittest.TestCase):
                  (Connection(response_error=OSError("SYNTHETIC_PRIVATE")), "response", "network_io_error"))
         for connection, stage, category in cases:
             client = self.make(connection)
-            with self.subTest(category=category), self.assertLogs(transport.LOGGER, level="WARNING") as logs:
+            with self.subTest(category=category), self.assertLogs(transport.logger, level="WARNING") as logs:
                 with self.assertRaises(transport.TransportError) as caught:
                     client.handshake(token=CREDENTIAL)
             error = caught.exception
@@ -217,7 +217,7 @@ class TransportTests(unittest.TestCase):
 
     def test_operation_diagnostics_omit_identifier_and_unknown_writes_stay_unknown(self):
         client = self.make(Connection(response_error=TimeoutError("SYNTHETIC_PRIVATE")))
-        with self.assertLogs(transport.LOGGER, level="WARNING") as logs:
+        with self.assertLogs(transport.logger, level="WARNING") as logs:
             with self.assertRaises(transport.TransportError):
                 client.request("operations/" + OP, {}, token=CREDENTIAL)
         self.assertIn("endpoint=operations/result", " ".join(logs.output))
@@ -318,7 +318,7 @@ class TransportTests(unittest.TestCase):
             transport.ModTarget(SCOPE, "synthetic.example.invalid", 8080),
             connection_factory=lambda target, timeout: connection,
             clock=lambda: now[0], failure_log=throttle)
-        with self.assertLogs(transport.LOGGER, level="WARNING") as logs:
+        with self.assertLogs(transport.logger, level="WARNING") as logs:
             for _ in range(3):
                 with self.assertRaises(transport.TransportError):
                     client.handshake(token=CREDENTIAL)
@@ -327,7 +327,7 @@ class TransportTests(unittest.TestCase):
         self.assertNotIn("suppressed=", logs.output[0])
 
         now[0] += 5
-        with self.assertLogs(transport.LOGGER, level="WARNING") as logs:
+        with self.assertLogs(transport.logger, level="WARNING") as logs:
             with self.assertRaises(transport.TransportError):
                 client.handshake(token=CREDENTIAL)
         self.assertEqual(len(logs.output), 1)
@@ -338,7 +338,7 @@ class TransportTests(unittest.TestCase):
         connection.response = Response(capability())
         client.handshake(token=CREDENTIAL)
         connection.connect_error = ConnectionRefusedError("SYNTHETIC_PRIVATE")
-        with self.assertLogs(transport.LOGGER, level="WARNING") as logs:
+        with self.assertLogs(transport.logger, level="WARNING") as logs:
             with self.assertRaises(transport.TransportError):
                 client.handshake(token=CREDENTIAL)
         self.assertEqual(len(logs.output), 1)
@@ -355,7 +355,7 @@ class TransportTests(unittest.TestCase):
 
     def test_capability_mismatch_log_names_field_without_logging_either_value(self):
         client = self.make(Connection(Response(capability("local"))))
-        with self.assertLogs(transport.LOGGER, level="WARNING") as logs:
+        with self.assertLogs(transport.logger, level="WARNING") as logs:
             with self.assertRaises(transport.TransportError) as caught:
                 client.handshake(token=CREDENTIAL, storage_mode="hybrid")
         self.assertEqual((caught.exception.code, caught.exception.category),

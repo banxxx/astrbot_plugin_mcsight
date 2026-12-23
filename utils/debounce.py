@@ -7,11 +7,7 @@
 import math
 import time
 
-try:
-    from astrbot.api import logger
-except ImportError:
-    import logging
-    logger = logging.getLogger(__name__)
+from astrbot.api import logger
 
 # 三档窗口（秒），判据是一次命令要付出什么：
 # HEAVY 要打全部服务器 + 画图 + 传图；MEDIUM 出图或跨境库往返；LIGHT 本地读写为主

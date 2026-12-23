@@ -5,6 +5,7 @@ from contextlib import closing
 import copy
 import importlib.util
 import json
+import logging
 from pathlib import Path
 import sqlite3
 import sys
@@ -18,6 +19,15 @@ PACKAGE = "_mcwatch_synthetic_official"
 package = ModuleType(PACKAGE)
 package.__path__ = [str(ROOT / "utils")]
 sys.modules[PACKAGE] = package
+
+# Production modules intentionally require AstrBot's logger directly. Keep the
+# isolated tests framework-free by providing only the logger surface they use.
+astrbot = ModuleType("astrbot")
+astrbot_api = ModuleType("astrbot.api")
+astrbot_api.logger = logging.getLogger(PACKAGE)
+astrbot.api = astrbot_api
+sys.modules["astrbot"] = astrbot
+sys.modules["astrbot.api"] = astrbot_api
 
 
 def module(name):
@@ -1562,7 +1572,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 class SenderTests(unittest.IsolatedAsyncioTestCase):
     def test_rejected_response_logs_numeric_code_without_body(self):
         delivery = sys.modules[PACKAGE + ".official_delivery"]
-        with self.assertLogs(delivery.LOGGER, level="WARNING") as logs:
+        with self.assertLogs(delivery.logger, level="WARNING") as logs:
             with self.assertRaises(runtime_module.OfficialApiError) as ctx:
                 delivery.checked_response(200, {"err_code": 40054005, "message": "SYNTHETIC_PRIVATE_BODY"})
         self.assertEqual(ctx.exception.category, "rejected")
@@ -1574,7 +1584,7 @@ class SenderTests(unittest.IsolatedAsyncioTestCase):
 
     def test_non_at_group_message_rejection_has_specific_message(self):
         delivery = sys.modules[PACKAGE + ".official_delivery"]
-        with self.assertLogs(delivery.LOGGER, level="WARNING"):
+        with self.assertLogs(delivery.logger, level="WARNING"):
             with self.assertRaises(runtime_module.OfficialApiError) as ctx:
                 delivery.checked_response(200, {"err_code": 304028})
         self.assertEqual(ctx.exception.category, "rejected")

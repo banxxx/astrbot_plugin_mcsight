@@ -335,7 +335,7 @@ class CommandIntegrationTests(unittest.TestCase):
             client = wire.transport.V2ModClient(target, connection_factory=lambda *_: connection)
             return wire.transport.V2TokenPeer(client, lambda: wire.CREDENTIAL, revalidate=guard)
         self.host.peer_factory = peer_factory
-        with self.assertLogs(wire.transport.LOGGER, level="WARNING"):
+        with self.assertLogs(wire.transport.logger, level="WARNING"):
             lines = self.execute()
         self.assertIn("模组 API 响应超时", " ".join(lines))
         self.assertIn("本次尚未提交绑定", " ".join(lines))
@@ -354,7 +354,7 @@ class CommandIntegrationTests(unittest.TestCase):
         connection = wire.Connection(response)
         self.host.peer_factory = lambda target, source, guard: wire.transport.V2TokenPeer(
             wire.transport.V2ModClient(target, connection_factory=lambda *_: connection), lambda: wire.CREDENTIAL, revalidate=guard)
-        with self.assertLogs(wire.transport.LOGGER, level="WARNING"):
+        with self.assertLogs(wire.transport.logger, level="WARNING"):
             lines = self.execute()
         self.assertIn("模组已响应", " ".join(lines))
         self.assertIn("capabilities/business", " ".join(lines))
@@ -371,7 +371,7 @@ class CommandIntegrationTests(unittest.TestCase):
         self.host.peer_factory = lambda target, source, guard: wire.transport.V2TokenPeer(
             wire.transport.V2ModClient(target, connection_factory=lambda *_: connection),
             lambda: wire.CREDENTIAL, revalidate=guard)
-        with self.assertLogs(wire.transport.LOGGER, level="WARNING"):
+        with self.assertLogs(wire.transport.logger, level="WARNING"):
             lines = self.execute()
         text = " ".join(lines)
         self.assertIn("机器人与模组", text)
@@ -387,7 +387,7 @@ class CommandIntegrationTests(unittest.TestCase):
         self.host.peer_factory = lambda target, source, guard: wire.transport.V2TokenPeer(
             wire.transport.V2ModClient(target, connection_factory=lambda *_: connection),
             lambda: wire.CREDENTIAL, revalidate=guard)
-        with self.assertLogs(wire.transport.LOGGER, level="WARNING"):
+        with self.assertLogs(wire.transport.logger, level="WARNING"):
             text = " ".join(self.execute())
         self.assertIn("环境 ID、群 OpenID 和服务器 UUID", text)
         self.assertIn("本次尚未提交绑定", text)

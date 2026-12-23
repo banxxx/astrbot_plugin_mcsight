@@ -7,17 +7,13 @@ messages. Tests inject an entirely synthetic HTTP object; no live session is sta
 import asyncio
 import inspect
 import json
-import logging
 import math
 from urllib.parse import quote
 
+from astrbot.api import logger
+
 from .official_core import OfficialError, identifier
 
-
-try:
-    from astrbot.api import logger as LOGGER
-except Exception:
-    LOGGER = logging.getLogger(__name__)
 MAX_REPLY_BYTES = 512 * 1024
 METHOD_PATHS = {"post_group_message": "messages", "post_group_base64file": "files"}
 API_ORIGIN = "https://api.bot.qq.com"
@@ -34,7 +30,7 @@ def _failure(status,result,category,message,*,rejected=False):
     # 只记录状态码与数字错误码，便于对照 QQ 开放平台文档；不记录响应正文。
     err_code = result.get("err_code") if isinstance(result, dict) else None
     code = result.get("code") if isinstance(result, dict) else None
-    LOGGER.warning("QQ 官方接口返回失败: status=%s err_code=%s code=%s category=%s",
+    logger.warning("QQ 官方接口返回失败: status=%s err_code=%s code=%s category=%s",
                    status, err_code if type(err_code) is int else "-",
                    code if type(code) is int else "-", category)
     raise OfficialApiError(category,message,rejected=rejected)

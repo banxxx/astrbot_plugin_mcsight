@@ -3,19 +3,13 @@
 Only the owner may supply settings. Nothing searches environment variables,
 option files, the old OneBot pool, user profiles, or a default database.
 """
-import logging
 import re
 import threading
 import time
 
+from astrbot.api import logger
+
 from .official_bindings import BindingError, OfficialBindings
-
-
-try:
-    from astrbot.api import logger as LOGGER
-except Exception:
-    LOGGER = logging.getLogger(__name__)
-
 
 TABLES = ("bindings_qqofficial", "bindings_qqofficial_ops")
 # TiDB Serverless 跨境 TCP 建连偶发丢包/超时：单次 TCP 尝试用较短超时，
@@ -568,7 +562,7 @@ class OfficialMySQLFactory:
                     if not self._active():
                         raise BindingError("NOT_SUPPORTED", "当前实例未开放官方中心。")
                     if self._shared and self._pool.announce(key):
-                        LOGGER.info("QQ 官方中心数据库连接已建立: host=%s port=%s database=%s",
+                        logger.info("QQ 官方中心数据库连接已建立: host=%s port=%s database=%s",
                                     values["host"], values["port"], values["database"])
                     if use_pool:
                         self._pool.mark_busy(key)
@@ -592,7 +586,7 @@ class OfficialMySQLFactory:
             host = values.get("host") if isinstance(values, dict) else None
             port = values.get("port") if isinstance(values, dict) else None
             database = values.get("database") if isinstance(values, dict) else None
-            LOGGER.warning("QQ 官方中心连接失败: host=%s port=%s database=%s error=%s errno=%s reason=%s",
+            logger.warning("QQ 官方中心连接失败: host=%s port=%s database=%s error=%s errno=%s reason=%s",
                            host if isinstance(host, str) else "-",
                            port if type(port) is int else "-",
                            database if isinstance(database, str) else "-",
@@ -628,11 +622,11 @@ class CheckedOfficialBindings(OfficialBindings):
         try:
             inspect_center(cursor)
         except BindingError as error:
-            LOGGER.warning("QQ 官方中心结构核验失败: code=%s", error.code)
+            logger.warning("QQ 官方中心结构核验失败: code=%s", error.code)
             raise
         except Exception as error:
             errno = error.args[0] if error.args else None
-            LOGGER.warning("QQ 官方中心结构核验失败: error=%s errno=%s",
+            logger.warning("QQ 官方中心结构核验失败: error=%s errno=%s",
                            type(error).__name__, errno if type(errno) is int else None)
             if error.args and error.args[0] in (1064, 1235):
                 raise BindingError("NOT_SUPPORTED", "中心不支持当前无写入核验方式，尚不能开放官方变更。") from None
