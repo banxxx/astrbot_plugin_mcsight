@@ -11,6 +11,7 @@ from .official_core import OfficialError, PLAYER_RE
 from .leaderboard_doc import build_doc
 from .stats_schema import CATEGORIES
 from .motd import REMARK_SRC_MOTD, effective_remark, motd_runs, remark_runs_of, remark_src_of, status_motd
+from .server_latency import tcp_latency
 
 
 READ_PATH = re.compile(r"^/api/(?:status|tps|stats/all|stats/[A-Za-z0-9_]{1,16})$")
@@ -148,8 +149,8 @@ def arguments(raw):
 
 
 class QueryService:
-    def __init__(self, *, mod=read_mod, status=read_mcstatus, clock=time.time, history=None):
-        self.mod, self.status, self.clock = mod, status, clock
+    def __init__(self, *, mod=read_mod, status=read_mcstatus, ping=tcp_latency, clock=time.time, history=None):
+        self.mod, self.status, self.ping, self.clock = mod, status, ping, clock
         self.history = history
 
     @staticmethod
@@ -264,6 +265,8 @@ class QueryService:
 
     async def _server(self, command, server, token, policy):
         name = server["name"]
+        ping = None
+        show_latency = policy["show_server_latency"]
         try:
             if command == "tps":
                 if server["api_port"] is None:
@@ -273,12 +276,15 @@ class QueryService:
                 return ([f"{name} · TPS {tps:.2f}" if tps >= 0 else f"{name} · TPS 暂不可用"],
                         {"name": name, "tps": tps if tps >= 0 else None})
             source = "模组"
+            slp = None
             try:
                 if server["api_port"] is None:
                     raise OfficialError("未配置模组")
+                if show_latency:
+                    ping = asyncio.create_task(self.ping(server["host"], server["game_port"]))
                 data = await self.mod(server, token, "/api/status")
             except OfficialError:
-                data = await self.status(server)
+                slp = data = await self.status(server)
                 source = "mcstatus（玩家名单为采样）"
             motd, runs = motd_runs(data.get("motd"))
             if motd and data.get("motd_runs"):
@@ -294,13 +300,17 @@ class QueryService:
             remark_entry = dict(server)
             if motd:
                 remark_entry.update(remark_motd=motd, remark_motd_runs=runs)
+            latency = number(await ping, -1) if ping is not None else -1
+            # 模组 API 的 latency 是玩家均值。只用机器人自己的 TCP 或 SLP 测量。
+            if show_latency and latency < 0 and slp is not None:
+                latency = number(slp.get("latency"), -1)
             # 与 OneBot 的 /在线 卡片同构，交给共享的 draw_status_pages 绘图
             card = {
                 "name": name,
                 "online": int(number(data.get("online_players"))),
                 "max": int(number(data.get("max_players"))),
                 "version": clean(data.get("version", "未知"), 60),
-                "latency": number(data["latency"]) if "latency" in data else None,
+                "latency": latency if latency >= 0 else None,
                 "remark": effective_remark(remark_entry),
                 "remark_runs": remark_runs_of(remark_entry),
                 "server_id": server.get("server_id"),
@@ -316,7 +326,7 @@ class QueryService:
             rows = [f"{name} · {card['online']}/{card['max']} 人 · {source}"]
             if policy["show_server_version"]:
                 rows.append("版本：" + card["version"])
-            if policy["show_server_latency"] and card["latency"] is not None:
+            if show_latency and card["latency"] is not None:
                 rows.append(f"延迟：{card['latency']:.0f} ms")
             players = data.get("players", [])
             names = [clean(p.get("name"), 32) for p in players[:100] if isinstance(p, dict)] if isinstance(players, list) else []
@@ -339,6 +349,11 @@ class QueryService:
             return rows + [""], card
         except OfficialError as error:
             return [f"{name} · {error}", ""], {"name": name, "error": str(error)}
+        finally:
+            if ping is not None:
+                if not ping.done():
+                    ping.cancel()
+                await asyncio.gather(ping, return_exceptions=True)
 
     async def _rank(self,parts,server,token,self_games=None,self_games_note=None):
         limit = 10

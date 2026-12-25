@@ -2,6 +2,7 @@
 import asyncio
 import base64
 from collections import OrderedDict
+from contextlib import nullcontext
 import hashlib
 import inspect
 import json
@@ -16,6 +17,7 @@ from .official_binding_policy import OfficialBindingPolicy
 from .official_binding_service import OfficialBindingService
 from .official_binding_host import OfficialBindingHost
 from .official_binding_commands import COMMANDS as BINDING_COMMANDS, OfficialBindingCommands
+from .official_binding_timing import binding_timing, record
 from .official_binding_recovery import OfficialFollowupRecovery
 from .official_binding_admin import OfficialBindingAdmin
 from .official_bindings import BindingError
@@ -644,7 +646,8 @@ class OfficialRuntime:
                 await sender.text("本群功能已关闭，请在后台「群与服务器 → 本群规则」中启用本群功能。")
                 return
             if command in BINDING_COMMANDS:
-                await self._binding_command(scope, sender, command, arguments, group, page_revision)
+                with binding_timing() if command == "bind" else nullcontext():
+                    await self._binding_command(scope, sender, command, arguments, group, page_revision)
                 return
             if command in ("bindcheck","checknick"):
                 await self._member_command(scope,sender,command,arguments,group,page_revision)
@@ -1049,9 +1052,13 @@ class OfficialRuntime:
             pages = [text] if len(text) <= 1550 else render_text_pages("绑定结果", lines)
         self.pages.put(scope, page_revision, [], pages, minimum_permission=minimum_permission)
         payload, count = self.pages.get_text(scope, page_revision, 1)
-        await sender.text(payload)
-        if count > 1:
-            await sender.text("继续查看：/mc page 2（10 分钟内有效）")
+        reply_started = time.monotonic()
+        try:
+            await sender.text(payload)
+            if count > 1:
+                await sender.text("继续查看：/mc page 2（10 分钟内有效）")
+        finally:
+            record("reply", reply_started)
 
     async def _member_command(self,scope,sender,command,arguments,group,page_revision):
         def guard():

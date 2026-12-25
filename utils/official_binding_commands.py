@@ -4,7 +4,7 @@ No command bodies, raw codes, nickname text or credentials are persisted here.
 Every mutation uses the same center state machine and event authorization.
 """
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import re
@@ -164,7 +164,10 @@ class OfficialBindingCommands:
                     if hasattr(session,"use"): session.use(server)
                     request = self._request(session, "bind")
                     request.update(user_id=event.user_id, token_code=words[0])
-                    result = session.service(server).bind(session.scope(server), request)
+                    factory = getattr(session.center, "connection_factory", None)
+                    lease = getattr(factory, "binding_session", nullcontext)
+                    with lease():
+                        result = session.service(server).bind(session.scope(server), request)
                     return "", self._result(result)
                 if command == "operation":
                     return "", self._operation(session, words, selected)
@@ -221,13 +224,18 @@ class OfficialBindingCommands:
             lines.append(diagnostic)
             return lines
         if error.code == "TOKEN_INVALID" and command == "bind":
-            return ["❌ 绑定码无效或已过期，请确认你输入的是游戏窗口内显示的6位绑定码（字母和数字）。",
-                    "如果绑定码已过期，请重新登录游戏获取新的绑定码。"]
+            return cls._invalid_token()
         if error.code in ("SERVER_REQUIRED", "INVALID_INPUT"):
             lines = str(error).splitlines() or [""]
             lines[0] = "❌ " + lines[0]
             return lines
         return ["❌ " + cls._label(command), "错误：" + str(error)]
+
+    @staticmethod
+    def _invalid_token():
+        return ["❌ 模组未接受这个绑定码。请保持游戏在线，使用当前显示的六位码。",
+                "绑定码有效期为 5 分钟，断线后旧码失效。请确认选对了取码服务器：",
+                "/绑定 <当前六位绑定码> -s <服务器名>"]
 
     @staticmethod
     def _servers(session):
@@ -255,9 +263,10 @@ class OfficialBindingCommands:
     def _bind_selection_required(servers, reason):
         # Only public names from the caller's permission-filtered candidates.
         # Never echo the transient code, addresses, IDs or connection settings.
-        return BindingError("SERVER_REQUIRED", reason +
-            "\n请指定游戏内显示绑定码的服务器：\n/绑定 <当前六位绑定码> -s <服务器名>" +
-            "\n可选服务器：" + "、".join(server["name"] for server in servers))
+        message = reason + "\n请指定取码服务器：\n/绑定 <当前六位绑定码> -s <服务器名>"
+        if servers:
+            message += "\n可选服务器：" + "、".join(server["name"] for server in servers)
+        return BindingError("SERVER_REQUIRED", message)
 
     def _locate(self, session, name, code):
         if name is not None:
@@ -272,7 +281,8 @@ class OfficialBindingCommands:
         tag = code[:2]
         candidates = [server for server in auto if tag_for_server(server["server_id"]) == tag]
         if not candidates:
-            raise BindingError("TOKEN_INVALID", MESSAGES["TOKEN_INVALID"])
+            raise self._bind_selection_required(auto,
+                "本群未自动匹配到取码服务器，尚未向模组验码。请核对所在群和绑定码前两位。")
         if len(candidates) == 1:
             session.peer(candidates[0])
             return candidates[0]
@@ -438,8 +448,7 @@ class OfficialBindingCommands:
         operation = result.get("operation")
         if operation is None:
             if code == "TOKEN_INVALID":
-                return ["❌ 绑定码无效或已过期，请确认你输入的是游戏窗口内显示的6位绑定码（字母和数字）。",
-                        "如果绑定码已过期，请重新登录游戏获取新的绑定码。"]
+                return cls._invalid_token()
             lines = ["❌ 操作失败", "错误：" + MESSAGES.get(code, MESSAGES["STORAGE_ERROR"])]
             if result.get("operation_id") and code in ("RESULT_UNKNOWN", "STORAGE_ERROR"):
                 lines.append(f"查询：/mc operation {result['operation_id']}")

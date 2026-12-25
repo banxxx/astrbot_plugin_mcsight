@@ -10,7 +10,6 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 import re
-import time
 
 from .official_core import OfficialError, identifier, uuid_value
 from .official_binding_code import normalize as normalize_code
@@ -47,16 +46,26 @@ def _scope(value):
     return BindingScope(value.get("environment_id"), value.get("group_id"), value.get("server_id"))
 
 
+def validate_token_expiry(value):
+    """Check Java Instant.toString() syntax without comparing two hosts' clocks."""
+    if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]{1,9})?Z", value):
+        raise ValueError("Invalid token expiry")
+    # Python 3.10 cannot parse nanoseconds. Only the calendar fields need
+    # further validation; the issuing mod checks lifetime at validate and reserve.
+    datetime.fromisoformat(value[:19])
+
+
 class OfficialBindingService:
-    def __init__(self, store, peer, *, policy_guard=None, clock=time.time):
-        methods = ("prepare_bind", "claim_reservation", "reserve", "commit_bind", "get_operation",
+    def __init__(self, store, peer, *, policy_guard=None):
+        methods = ("prepare_bind_and_claim", "claim_reservation", "reserve", "commit_bind", "get_operation",
                    "find_request", "acknowledge", "abort", "prepare_unbind", "commit_unbind", "defer")
         if any(not callable(getattr(store, name, None)) for name in methods):
             raise TypeError("Explicit official transaction store required")
         if peer is not None and any(not callable(getattr(peer, name, None))
                                     for name in ("validate", "reserve", "finalize", "status")):
             raise TypeError("Explicit token peer required")
-        self.store, self.peer, self.policy_guard, self.clock = store, peer, policy_guard, clock
+        self.store, self.peer, self.policy_guard = store, peer, policy_guard
 
     @staticmethod
     def _result(code, operation=None, *, operation_id=None, followup_code=None):
@@ -203,12 +212,11 @@ class OfficialBindingService:
             with self._policy(scope, safe_intent, "submit") as lease:
                 if lease.revision != request["policy_revision"]:
                     raise BindingError("CONFLICT", "当前策略已变化。")
-            existing = self.store.find_request(scope.environment_id, scope.group_id, request["request_key"])
-            if existing is None:
-                existing = self.store.get_operation(scope.environment_id, op_id, group_id=scope.group_id)
-                if existing is not None and existing["request_key"] != request["request_key"]:
-                    raise BindingError("CONFLICT", "操作编号已用于其它请求。")
+            existing = self.store.find_request(scope.environment_id, scope.group_id, request["request_key"],
+                                               operation_id=op_id)
             if existing is not None:
+                if existing["request_key"] != request["request_key"]:
+                    raise BindingError("CONFLICT", "操作编号已用于其它请求。")
                 self._same_request(existing, scope, request)
                 if existing["state"] in TERMINAL:
                     return self._result(existing["result_code"], existing)
@@ -218,24 +226,23 @@ class OfficialBindingService:
             if (not isinstance(game, str) or not GAME_RE.fullmatch(game) or match.get("game_key") != game.lower()
                     or (request.get("game_id") is not None and game != request["game_id"])):
                 raise BindingError("CONFLICT", "验证码账号与请求不一致。")
-            expires = match.get("expires_at")
-            if not isinstance(expires, str) or not expires.endswith("Z"):
-                raise BindingError("STORAGE_ERROR", "验证码期限格式无效。")
-            if datetime.fromisoformat(expires[:-1] + "+00:00").timestamp() <= self.clock():
-                raise BindingError("TOKEN_INVALID", "验证码已过期。")
+            try:
+                validate_token_expiry(match.get("expires_at"))
+            except ValueError:
+                raise BindingError("STORAGE_ERROR", "验证码期限格式无效。") from None
             safe_intent["game_id"] = game
             with self._policy(scope, safe_intent, "prepare") as lease:
                 if lease.revision != request["policy_revision"]:
                     raise BindingError("CONFLICT", "当前策略已变化。")
-                operation = self.store.prepare_bind(operation_id=op_id, request_key=request["request_key"],
+                operation, claimed = self.store.prepare_bind_and_claim(operation_id=op_id, request_key=request["request_key"],
                     environment_id=scope.environment_id, group_id=scope.group_id, actor_kind=request["actor_kind"],
                     actor_id=request["actor_id"], user_id=request["user_id"], server_id=scope.server_id,
                     token_generation=match["token_generation"], game_id=game, policy_revision=lease.revision,
                     target_server_ids=request["target_server_ids"], authorization=request["authorization"],
                     nickname_basis=lease.nickname_basis)
                 op_id = operation["operation_id"]
-                claimed = False
                 if operation["state"] == "PREPARED" and not operation["followup"].get("token_reservation"):
+                    # A pre-upgrade or interrupted prepare may still need its first claim.
                     operation, claimed = self.store.claim_reservation(environment_id=scope.environment_id,
                         group_id=scope.group_id, operation_id=op_id, token_generation=operation["token_generation"])
             if not claimed:

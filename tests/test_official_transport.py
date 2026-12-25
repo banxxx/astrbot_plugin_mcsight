@@ -509,6 +509,27 @@ class WirePeerTests(unittest.TestCase):
         self.assertNotIn("123456", str(result))
         self.assertTrue(all(c.closed for c in self.connections))
 
+    def test_mod_accepts_code_even_when_its_clock_is_behind_the_bot(self):
+        self.handshake()
+        found = self.validate_data()
+        found["data"]["expires_at"] = "2001-02-03T04:05:06.123Z"
+        self.responses.extend(Response(data) for data in (found, self.reserve_data(), self.finalize_data()))
+        service = self.service_module.OfficialBindingService(self.store, self.peer, policy_guard=self.guard)
+        result = service.bind(SCOPE, self.request)
+        self.assertEqual(result["state"], "COMMITTED")
+        self.assertEqual(len(self.connections), 4)
+
+    def test_java_nanoseconds_accepted_but_expiry_at_reservation_cannot_commit(self):
+        self.handshake()
+        found = self.validate_data()
+        found["data"]["expires_at"] = "2099-01-01T00:00:00.123456789Z"
+        self.responses.extend([Response(found), Response(envelope(code="TOKEN_INVALID", success=False), status=400)])
+        service = self.service_module.OfficialBindingService(self.store, self.peer, policy_guard=self.guard)
+        result = service.bind(SCOPE, self.request)
+        self.assertEqual((result["code"], result["success"]), ("TOKEN_INVALID", False))
+        self.assertEqual(self.store.active_snapshot(ENV, GROUP, USER), [])
+        self.assertEqual(len(self.connections), 3)
+
     def test_failed_rehandshake_disables_previously_ready_peer(self):
         self.handshake()
         self.assertTrue(self.peer.ready)
@@ -557,6 +578,7 @@ class WirePeerTests(unittest.TestCase):
     def test_validate_checks_name_generation_expiry_and_no_unspecified_extra_data(self):
         self.handshake()
         for change in ({"game_key": "wrong"}, {"game_id": "../bad"}, {"expires_at": "tomorrow"},
+                       {"expires_at": "2099-02-30T00:00:00Z"}, {"expires_at": "2099-01-01T00:00:00.1234567890Z"},
                        {"token_generation": "bad"}, {"unexpected": "SYNTHETIC_PRIVATE"}):
             data = self.validate_data()
             data["data"].update(change)

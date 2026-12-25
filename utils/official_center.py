@@ -3,6 +3,7 @@
 Only the owner may supply settings. Nothing searches environment variables,
 option files, the old OneBot pool, user profiles, or a default database.
 """
+from contextlib import contextmanager
 import re
 import threading
 import time
@@ -15,18 +16,18 @@ TABLES = ("bindings_qqofficial", "bindings_qqofficial_ops")
 # TiDB Serverless 跨境 TCP 建连偶发丢包/超时：单次 TCP 尝试用较短超时，
 # 在建连阶段做有限重试；业务 SQL 本身仍不重放。查询超时单独放宽，避免
 # 首次 SET SESSION / 事务查询被误判为 2013。
-CONNECT_TIMEOUT = 4
+CONNECT_TIMEOUT = 3
 # PyMySQL 的 connect_timeout 只限制 TCP connect，TLS/握手/初始化命令使用
 # read/write_timeout。握手阶段先收紧，避免一次丢包把命令拖到 15 秒；建连
 # 成功后再把业务查询超时放宽到 QUERY_TIMEOUT。
 CONNECT_IO_TIMEOUT = 5
 QUERY_TIMEOUT = 15
-CONNECT_ATTEMPTS = 5
-CONNECT_RETRY_DELAYS = (0.5, 1.0, 1.0, 2.0)
+CONNECT_ATTEMPTS = 3
+CONNECT_RETRY_DELAYS = (0.25, 0.5)
 MAX_IDLE_CONNECTIONS = 4
 MAX_POOL_KEYS = 4
 IDLE_PING_AFTER = 2.0
-WAIT_FOR_IDLE_TIMEOUT = 5.0
+WAIT_FOR_IDLE_TIMEOUT = 0.5
 PREFLIGHT_TTL = 60.0
 TRANSIENT_CONNECT_ERRNOS = {1040, 2002, 2003, 2006, 2013}
 SESSION_SQL = ("SELECT @@SESSION.sql_mode AS sql_mode, @@SESSION.time_zone AS time_zone,"
@@ -345,6 +346,10 @@ class _ConnectionPool:
             if connection is not None:
                 return connection
             with self._cond:
+                # A release between take() and acquiring the condition must not
+                # be missed, even if it was the last borrower.
+                if self._idle.get(key):
+                    continue
                 if self._busy.get(key, 0) <= 0:
                     return None
                 remaining = deadline - time.monotonic()
@@ -450,6 +455,22 @@ class OfficialMySQLFactory:
         self._connect = connect_once
         self._shared = pool is not None
         self._pool = pool if pool is not None else _ConnectionPool()
+        self._local = threading.local()
+
+    @contextmanager
+    def binding_session(self):
+        """Keep one idle physical connection between this worker's short transactions."""
+        if not self._shared or getattr(self._local, "binding", False):
+            yield
+            return
+        self._local.binding = True
+        try:
+            yield
+        finally:
+            self._local.binding = False
+            held = self._local.__dict__.pop("held", None)
+            if held is not None:
+                self._release(*held)
 
     def _discard(self, connection, key=None):
         OfficialBindings._quiet(connection, "close")
@@ -460,6 +481,9 @@ class OfficialMySQLFactory:
                 pass
 
     def _release(self, connection, key):
+        if key is not None and getattr(self._local, "binding", False) and not hasattr(self._local, "held"):
+            self._local.held = connection, key
+            return
         keep = False
         if key is not None and (self._shared or self._active()):
             try:
@@ -540,6 +564,14 @@ class OfficialMySQLFactory:
             use_pool = self._connect is None
             key = tuple(values[name] for name in ("host", "port", "user", "password", "database", "ssl_ca"))
             if use_pool:
+                held = self._local.__dict__.pop("held", None)
+                if held is not None:
+                    connection, previous_key = held
+                    if previous_key == key:
+                        # Already counted as busy. The active guard and settings
+                        # above must run again before every new transaction.
+                        return _ReusableConnection(self, connection, key)
+                    self._discard(connection, previous_key)
                 reused = self._take_idle(key, wait=True)
                 if reused is not None:
                     return self._reuse(reused, key)
@@ -549,21 +581,20 @@ class OfficialMySQLFactory:
                     if attempt > 0 and use_pool:
                         # 重试前先看恢复循环/其它命令是否已归还健康连接；
                         # 跨境链路上复用旧连接通常比重新握手可靠得多。
-                        reused = self._take_idle(key, wait=True)
+                        reused = self._take_idle(key)
                         if reused is not None:
                             return self._reuse(reused, key)
                     if not self._active():
                         raise BindingError("NOT_SUPPORTED", "当前实例未开放官方中心。")
                     connection = self._open(values)
-                    self._extend_query_timeouts(connection)
                     if not self._active():
                         raise BindingError("NOT_SUPPORTED", "当前实例未开放官方中心。")
                     self._prepare(connection)
+                    self._extend_query_timeouts(connection)
                     if not self._active():
                         raise BindingError("NOT_SUPPORTED", "当前实例未开放官方中心。")
                     if self._shared and self._pool.announce(key):
-                        logger.info("QQ 官方中心数据库连接已建立: host=%s port=%s database=%s",
-                                    values["host"], values["port"], values["database"])
+                        logger.info("QQ 官方中心数据库连接已建立")
                     if use_pool:
                         self._pool.mark_busy(key)
                         return _ReusableConnection(self, connection, key)
@@ -583,15 +614,9 @@ class OfficialMySQLFactory:
             raise
         except Exception as error:
             errno = _error_errno(error)
-            host = values.get("host") if isinstance(values, dict) else None
-            port = values.get("port") if isinstance(values, dict) else None
-            database = values.get("database") if isinstance(values, dict) else None
-            logger.warning("QQ 官方中心连接失败: host=%s port=%s database=%s error=%s errno=%s reason=%s",
-                           host if isinstance(host, str) else "-",
-                           port if type(port) is int else "-",
-                           database if isinstance(database, str) else "-",
-                           type(error).__name__, errno,
-                           _error_reason(error))
+            logger.warning("QQ 官方中心连接失败: source=%s error=%s errno=%s reason=%s",
+                           "bind" if getattr(self._local, "binding", False) else "other",
+                           type(error).__name__, errno, _error_reason(error))
             if errno in (1044, 1045, 1142, 1143):
                 raise BindingError("UNAUTHORIZED", "官方中心连接权限不足。") from None
             raise BindingError("DB_UNAVAILABLE", "官方中心连接未建立，暂停变更。") from None

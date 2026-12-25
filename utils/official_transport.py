@@ -8,7 +8,6 @@ inject connection objects and never run the default network connection factory.
 """
 from copy import deepcopy
 from dataclasses import dataclass, field
-from datetime import datetime
 import http.client
 import json
 import math
@@ -24,7 +23,8 @@ from astrbot.api import logger
 from .official_core import OfficialError, identifier, uuid_value
 from .official_binding_code import normalize as normalize_code
 from .official_bindings import BindingError, GAME_RE, MAX_EFFECTS, MAX_JSON_BYTES, _json, _revision
-from .official_binding_service import BindingScope
+from .official_binding_service import BindingScope, validate_token_expiry
+from .official_binding_timing import record
 from .official_protocol import MESSAGES
 
 
@@ -426,6 +426,7 @@ class V2ModClient:
             raise diagnose(TransportError("RESULT_UNKNOWN" if mutation and dispatched else "DB_UNAVAILABLE",
                                           category, may_have_executed=mutation and dispatched)) from None
         finally:
+            record(endpoint, started)
             if response is not None:
                 try:
                     response.close()
@@ -603,9 +604,7 @@ class V2TokenPeer:
             if set(data) != required or not GAME_RE.fullmatch(data["game_id"]) or data["game_key"] != data["game_id"].lower():
                 raise ValueError
             uuid_value(data["token_generation"])
-            if not isinstance(data["expires_at"], str) or not data["expires_at"].endswith("Z"):
-                raise ValueError
-            datetime.fromisoformat(data["expires_at"][:-1] + "+00:00")
+            validate_token_expiry(data["expires_at"])
         except (KeyError, TypeError, ValueError):
             raise TransportError("STORAGE_ERROR", "validate_receipt") from None
         return dict(data, state="FOUND")

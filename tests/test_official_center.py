@@ -3,6 +3,8 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import re
+import sys
+from types import ModuleType
 import unittest
 from unittest import mock
 
@@ -66,6 +68,12 @@ class Connection:
 def settings():
     return dict(host="db.example.invalid", port=4000, database="synthetic_official",
                 user="SYNTHETIC_DB_USER", password="SYNTHETIC_NOT_A_REAL_PASSWORD", ssl_ca="SYNTHETIC_PUBLIC_CA.pem")
+
+
+def connector(connect):
+    stub = ModuleType("pymysql")
+    stub.connect = connect
+    return mock.patch.dict(sys.modules, {"pymysql": stub})
 
 
 class CenterAdapterTests(unittest.TestCase):
@@ -298,11 +306,11 @@ class CenterAdapterTests(unittest.TestCase):
         def fail(**options):
             calls.append(True)
             raise RuntimeError(1045, "SYNTHETIC_PRIVATE_PASSWORD")
-        with self.assertLogs(center.LOGGER, level="WARNING") as logs:
+        with self.assertLogs(center.logger, level="WARNING") as logs:
             self.assertCode("UNAUTHORIZED", center.OfficialMySQLFactory(settings, lambda: True, connect_once=fail))
         self.assertEqual(len(calls), 1)
         joined = "\n".join(logs.output)
-        self.assertIn("host=db.example.invalid port=4000 database=synthetic_official", joined)
+        self.assertNotIn("db.example.invalid", joined)
         self.assertIn("error=RuntimeError errno=1045", joined)
         self.assertIn("reason=other", joined)
         self.assertNotIn("SYNTHETIC_PRIVATE_PASSWORD", joined)
@@ -317,12 +325,12 @@ class CenterAdapterTests(unittest.TestCase):
                 calls.append(True)
                 raise RuntimeError(2003, detail)
             with mock.patch.object(center.time, "sleep", lambda *_: None):
-                with self.assertLogs(center.LOGGER, level="WARNING") as logs:
+                with self.assertLogs(center.logger, level="WARNING") as logs:
                     self.assertCode("DB_UNAVAILABLE", center.OfficialMySQLFactory(settings, lambda: True, connect_once=fail))
             self.assertEqual(len(calls), center.CONNECT_ATTEMPTS)
             joined = "\n".join(logs.output)
             self.assertIn("reason=" + reason, joined)
-            self.assertIn("host=db.example.invalid", joined)
+            self.assertNotIn("db.example.invalid", joined)
             self.assertNotIn("SYNTHETIC_HOST", joined)
 
     def test_factory_retries_transient_connect_failure_then_succeeds(self):
@@ -356,7 +364,7 @@ class CenterAdapterTests(unittest.TestCase):
             connections.append(connection)
             return connection
         factory = center.OfficialMySQLFactory(settings, lambda: True)
-        with mock.patch("pymysql.connect", connect):
+        with connector(connect):
             first = factory()
             first.commit()
             first.close()
@@ -376,7 +384,7 @@ class CenterAdapterTests(unittest.TestCase):
             connections.append(connection)
             return connection
         pool = center._ConnectionPool()
-        with mock.patch("pymysql.connect", connect):
+        with connector(connect):
             first_factory = center.OfficialMySQLFactory(settings, lambda: True, pool=pool)
             first = first_factory()
             first.commit()
@@ -398,7 +406,7 @@ class CenterAdapterTests(unittest.TestCase):
             connections.append(connection)
             return connection
         factory = center.OfficialMySQLFactory(settings, lambda: True)
-        with mock.patch("pymysql.connect", connect):
+        with connector(connect):
             first = factory()
             first._connection.commit_error = True
             with self.assertRaises(TimeoutError):
@@ -409,6 +417,33 @@ class CenterAdapterTests(unittest.TestCase):
         self.assertEqual(len(connects), 2)
         self.assertTrue(connections[0].closed)
         self.assertFalse(connections[1].closed)
+
+    def test_bind_reuses_connection_across_transactions_and_releases_it_for_recovery(self):
+        options = settings()
+        pool = center._ConnectionPool()
+        self.addCleanup(pool.close_all)
+        active = True
+        factory = center.OfficialMySQLFactory(lambda: options, lambda: active, pool=pool)
+        recovery = center.OfficialMySQLFactory(lambda: options, lambda: True, pool=pool)
+        first, other = Connection(), Connection()
+        with connector(mock.Mock(side_effect=[first, other])):
+            with factory.binding_session():
+                tx = factory()
+                tx.begin()
+                tx.commit()
+                tx.close()
+                with mock.patch.object(center, "WAIT_FOR_IDLE_TIMEOUT", 0):
+                    background = recovery()
+                self.assertIs(background._connection, other)
+                background.close()
+                tx = factory()
+                self.assertIs(tx._connection, first)
+                tx.close()
+                active = False
+                self.assertCode("NOT_SUPPORTED", factory)
+            reused = recovery()
+            self.assertIs(reused._connection, first)
+            reused.close()
 
     def test_manual_ddl_matches_contract_and_never_touches_old_table(self):
         sql = (ROOT / "sql" / "qq_official_v1.sql").read_text(encoding="utf-8")

@@ -199,9 +199,25 @@ class CommandIntegrationTests(unittest.TestCase):
     def test_explicit_server_failure_never_probes_another_server(self):
         self.update({"servers": self.group["servers"] + [prior.server("two")]})
         self.peer().valid = False
-        self.execute()
+        lines = self.execute()
+        self.assertIn("模组未接受", str(lines))
+        self.assertNotIn("123456", str(lines))
+        self.assertEqual(self.peer().calls, ["handshake", "validate"])
         self.assertEqual(self.peer(1).calls, [])
         self.assertIsNone(self.operation())
+
+    def test_unknown_tag_requests_selection_without_sending_code_then_explicit_bind_works(self):
+        with patch.object(commands, "tag_for_server", return_value="AA"):
+            lines = self.execute(arguments="BB1234")
+            self.assertIn("尚未向模组验码", str(lines))
+            self.assertIn("-s", str(lines))
+            self.assertIn("可选服务器：one", str(lines))
+            self.assertNotIn("BB1234", str(lines))
+            self.assertEqual(self.peers, {})
+            self.assertIsNone(self.operation())
+            self.execute(arguments="BB1234 -s one")
+        self.assertEqual(self.operation()["state"], "COMMITTED")
+        self.assertEqual(self.peer().calls, ["handshake", "validate", "reserve", "finalize"])
 
     def tag_map(self):
         alphabet = "".join(chr(c) for c in range(48, 58)) + "".join(chr(c) for c in range(65, 91) if chr(c) not in ("I", "L", "O", "U"))
@@ -267,7 +283,8 @@ class CommandIntegrationTests(unittest.TestCase):
             return tags.get(sid, "ZZ")
         with patch.object(commands, "tag_for_server", tag):
             lines = self.execute(arguments="HH1234")
-        self.assertIn("绑定码无效或已过期", str(lines))
+        self.assertIn("尚未向模组验码", str(lines))
+        self.assertNotIn("过期", str(lines))
         self.assertNotIn("SYNTHETIC_HIDDEN", str(lines))
         self.assertNotIn("SYNTHETIC_NO_MOD", str(lines))
         self.assertEqual(self.peers, {})

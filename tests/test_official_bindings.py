@@ -294,7 +294,7 @@ class CenterTransactionTests(unittest.TestCase):
     def test_center_unavailable_never_creates_fallback_data(self):
         def unavailable(): raise OSError("SYNTHETIC_PRIVATE_ENDPOINT")
         store = bindings_module.OfficialBindings(unavailable)
-        with self.assertLogs(bindings_module.LOGGER, level="WARNING") as logs:
+        with self.assertLogs(bindings_module.logger, level="WARNING") as logs:
             with self.assertRaises(bindings_module.BindingError) as caught:
                 store.abort(environment_id=ENV, group_id=GROUP, operation_id=OP_A)
         self.assertEqual(caught.exception.code, "DB_UNAVAILABLE")

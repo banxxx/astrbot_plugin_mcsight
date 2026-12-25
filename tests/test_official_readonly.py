@@ -745,14 +745,73 @@ class QueryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_status_falls_back_without_reading_binding_state_and_skips_hidden(self):
         calls = []
+        probes = []
         async def mod(s, token, endpoint):
             calls.append((s["name"], endpoint)); raise core.OfficialError("synthetic unavailable")
         async def status(s):
-            calls.append((s["name"], "mcstatus")); return {"online_players": 2, "max_players": 20, "players": []}
-        service = queries.QueryService(mod=mod, status=status)
-        title, lines = await service.query("status", "", self.group([server(), server("hidden", hidden=True)]), "SYNTHETIC")
+            calls.append((s["name"], "mcstatus"))
+            return {"online_players": 2, "max_players": 20, "latency": 28, "players": []}
+        async def ping(host, port):
+            probes.append((host, port))
+            return None
+        service = queries.QueryService(mod=mod, status=status, ping=ping)
+        hidden = server("hidden", host="hidden.example.invalid", hidden=True)
+        document = await service.query("status", "", self.group([server(), hidden]), "SYNTHETIC")
         self.assertEqual(calls, [("one", "/api/status"), ("one", "mcstatus")])
-        self.assertIn("mcstatus", " ".join(lines))
+        self.assertEqual(probes, [("mc.example.invalid", 25565)])
+        self.assertIn("mcstatus", " ".join(document.lines))
+        self.assertEqual(document.data[0]["latency"], 28)
+
+    async def test_empty_mod_server_probes_game_port_concurrently(self):
+        api_started = asyncio.Event()
+        probe_started = asyncio.Event()
+
+        async def mod(s, token, endpoint):
+            self.assertEqual(endpoint, "/api/status")
+            api_started.set()
+            await probe_started.wait()
+            return {"online_players": 0, "max_players": 20, "players": []}
+
+        async def ping(host, port):
+            probe_started.set()
+            self.assertEqual((host, port), ("mc.example.invalid", 25570))
+            await api_started.wait()
+            return 33.4
+
+        service = queries.QueryService(mod=mod, status=forbidden, ping=ping)
+        group = self.group([server(game_port=25570, api_port=8080)])
+        document = await asyncio.wait_for(service.query("status", "", group, "SYNTHETIC"), 2)
+        self.assertEqual(document.data[0]["online"], 0)
+        self.assertEqual(document.data[0]["latency"], 33.4)
+        self.assertIn("延迟：33 ms", document.lines)
+
+    async def test_unavailable_probe_keeps_players_and_ignores_player_ping(self):
+        async def mod(s, token, endpoint):
+            return {"online_players": 1, "players": [{"name": "Player_A"}], "latency": 100}
+
+        async def ping(host, port):
+            return None
+
+        service = queries.QueryService(mod=mod, status=forbidden, ping=ping)
+        group = self.group([server()])
+        document = await service.query("status", "", group, "SYNTHETIC")
+        card = document.data[0]
+        self.assertEqual(card["online"], 1)
+        self.assertEqual([p["name"] for p in card["players"]], ["Player_A"])
+        self.assertIsNone(card["latency"])
+
+        group["policy"]["show_server_latency"] = False
+        service = queries.QueryService(mod=mod, status=forbidden, ping=forbidden)
+        document = await service.query("status", "", group, "SYNTHETIC")
+        self.assertIsNone(document.data[0]["latency"])
+
+    async def test_unmodded_server_uses_status_latency_without_extra_probe(self):
+        async def status(s):
+            return {"online_players": 1, "max_players": 20, "latency": 42, "players": []}
+
+        service = queries.QueryService(mod=forbidden, status=status, ping=forbidden)
+        document = await service.query("status", "", self.group([server(api_port=None)]), "SYNTHETIC")
+        self.assertEqual(document.data[0]["latency"], 42)
 
     async def test_rank_uses_game_ticks_and_public_data_only(self):
         async def mod(s, token, endpoint):
@@ -784,7 +843,9 @@ class QueryTests(unittest.IsolatedAsyncioTestCase):
             if endpoint == "/api/tps":
                 return {"tps": 20}
             return {"online_players": 1, "max_players": 20, "players": []}
-        service = queries.QueryService(mod=mod)
+        async def ping(host, port):
+            return 12
+        service = queries.QueryService(mod=mod, status=forbidden, ping=ping)
         group = self.group([server(), server("two"), server("hidden", hidden=True)])
 
         status = await service.query("status", "-s two", group, "SYNTHETIC")
@@ -831,7 +892,9 @@ class QueryTests(unittest.IsolatedAsyncioTestCase):
                 return {"players": [{"name": "Player_A", "stats": {"play_time": 72000},
                                      "last_seen": 10**13}]}
             raise AssertionError(endpoint)
-        service = queries.QueryService(mod=mod)
+        async def ping(host, port):
+            return 18
+        service = queries.QueryService(mod=mod, status=forbidden, ping=ping)
         group = self.group([server()])
 
         status = await service.query("status", "", group, "SYNTHETIC")
@@ -841,6 +904,7 @@ class QueryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(card["name"], "one")
         self.assertEqual(card["online"], 2)
         self.assertEqual(card["max"], 20)
+        self.assertEqual(card["latency"], 18)
         self.assertEqual(card["remark"], "合成测试")
         self.assertEqual([p["name"] for p in card["players"]], ["Player_A"])
         title, lines = status

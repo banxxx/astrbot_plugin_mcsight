@@ -8,10 +8,12 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import re
+from time import monotonic
 
 from astrbot.api import logger
 
 from .official_core import OfficialError, identifier, uuid_value
+from .official_binding_timing import record
 
 GAME_RE = re.compile(r"^[A-Za-z0-9_]{1,16}$")
 HEX_64 = re.compile(r"^[a-f0-9]{64}$")
@@ -125,9 +127,15 @@ class OfficialBindings:
     @contextmanager
     def _transaction(self):
         connection = cursor = None
+        sql_started = None
         committing = False
         try:
-            connection = self.connection_factory()
+            started = monotonic()
+            try:
+                connection = self.connection_factory()
+            finally:
+                record("acquire", started)
+            sql_started = monotonic()
             cursor = connection.cursor()
             begin = getattr(connection, "begin", None)
             if callable(begin):
@@ -167,6 +175,8 @@ class OfficialBindings:
         finally:
             self._quiet(cursor, "close")
             self._quiet(connection, "close")
+            if sql_started is not None:
+                record("sql", sql_started)
 
     @staticmethod
     def _quiet(target, method):
@@ -367,7 +377,7 @@ class OfficialBindings:
 
     @staticmethod
     def _bind_payload(*, environment_id, group_id, actor_kind, actor_id, user_id, server_id, token_generation,
-                      game_id, policy_revision, target_server_ids, authorization, nickname_basis):
+                      game_id, policy_revision, target_server_ids, authorization, nickname_basis=None):
         environment_id = uuid_value(environment_id)
         group_id = identifier(group_id)
         actor_id, user_id = identifier(actor_id), identifier(user_id)
@@ -409,19 +419,16 @@ class OfficialBindings:
             "kind": "bind", "intent": intent, "nickname_basis": basis,
         }
 
-    def prepare_bind(self, *, operation_id, request_key, environment_id, group_id, actor_kind, actor_id,
-                     user_id, server_id, token_generation, game_id, policy_revision, target_server_ids,
-                     authorization, nickname_basis=None):
-        operation_id = uuid_value(operation_id)
-        if not isinstance(request_key, str) or not HEX_64.fullmatch(request_key):
-            raise OfficialError("请求幂等键无效。")
-        intent = self._bind_payload(environment_id=environment_id, group_id=group_id, actor_kind=actor_kind,
-            actor_id=actor_id, user_id=user_id, server_id=server_id, token_generation=token_generation,
-            game_id=game_id, policy_revision=policy_revision, target_server_ids=target_server_ids,
-            authorization=authorization, nickname_basis=nickname_basis)
-        return self._prepare(operation_id, request_key, intent)
+    def prepare_bind(self, *, operation_id, request_key, **values):
+        operation, _ = self._prepare(operation_id, request_key, self._bind_payload(**values))
+        return operation
 
-    def _prepare(self, operation_id, request_key, intent):
+    def prepare_bind_and_claim(self, *, operation_id, request_key, **values):
+        """Only the transaction inserting the dispatch marker may send a new reserve."""
+        intent = self._bind_payload(**values)
+        return self._prepare(operation_id, request_key, intent, claim=True)
+
+    def _prepare(self, operation_id, request_key, intent, *, claim=False):
         operation_id = uuid_value(operation_id)
         if not isinstance(request_key, str) or not HEX_64.fullmatch(request_key):
             raise BindingError("INVALID_INPUT", "请求幂等键无效。")
@@ -448,7 +455,7 @@ class OfficialBindings:
             if same_id is not None:
                 if same_id["payload_hash"] != digest or same_id["request_key"] != request_key:
                     raise BindingError("CONFLICT", "该操作编号已用于不同载荷。")
-                return self._public_operation(same_id)
+                return self._public_operation(same_id), False
             existing = self._one(cursor,
                 "SELECT operation_id, environment_id, request_key, payload_hash FROM bindings_qqofficial_ops"
                 " WHERE environment_id=? AND request_key=?" + (" FOR UPDATE" if self.supports_for_update else ""),
@@ -456,7 +463,7 @@ class OfficialBindings:
             if existing is not None:
                 if existing["payload_hash"] != digest:
                     raise BindingError("CONFLICT", "请求幂等键已用于不同操作，请查询原操作。")
-                return self._public_operation(self._operation(cursor, existing["operation_id"], lock=False))
+                return self._public_operation(self._operation(cursor, existing["operation_id"], lock=False)), False
             if intent["token_generation"] is not None:
                 generation = self._one(cursor,
                     "SELECT operation_id,payload_hash,state FROM bindings_qqofficial_ops"
@@ -466,7 +473,11 @@ class OfficialBindings:
                 if generation is not None:
                     if generation["payload_hash"] != digest or generation["state"] in ("ABORTED", "REJECTED"):
                         raise BindingError("CONFLICT", "验证码代次已被占用或作废，请查询原操作或取得新码。")
-                    return self._public_operation(self._operation(cursor, generation["operation_id"], lock=False))
+                    return self._public_operation(self._operation(cursor, generation["operation_id"], lock=False)), False
+            followup = {"token_finalize": None, "delivery": {}}
+            if claim:
+                followup["token_reservation"] = {"state": "PENDING", "token_generation": intent["token_generation"],
+                                                 "reservation_id": None}
             p = self.placeholder
             cursor.execute(
                 "INSERT INTO bindings_qqofficial_ops (operation_id,environment_id,group_id,request_key,payload_hash,kind,"
@@ -477,9 +488,8 @@ class OfficialBindings:
                  intent["actor_kind"], intent["actor_id"], intent["user_id"], intent["server_id"],
                  intent["token_generation"], None, int(intent["policy_revision"]), _json(intent["intent"]),
                  _json(intent["nickname_basis"]) if intent["nickname_basis"] else None,
-                 "PREPARED", "PREPARED", "[]", _json({"token_finalize": None, "delivery": {}}),
-                 None, now, now))
-            return self._public_operation(self._operation(cursor, operation_id, lock=False))
+                 "PREPARED", "PREPARED", "[]", _json(followup), now if claim else None, now, now))
+            return self._public_operation(self._operation(cursor, operation_id, lock=False)), claim
 
     def get_operation(self, environment_id, operation_id, *, group_id):
         environment_id, operation_id = uuid_value(environment_id), uuid_value(operation_id)
@@ -490,15 +500,22 @@ class OfficialBindings:
                 return None
             return self._public_operation(row)
 
-    def find_request(self, environment_id, group_id, request_key):
+    def find_request(self, environment_id, group_id, request_key, *, operation_id=None):
         uuid_value(environment_id)
         identifier(group_id)
         if not isinstance(request_key, str) or not HEX_64.fullmatch(request_key):
             raise BindingError("INVALID_INPUT", "请求幂等键无效。")
+        # Both unique lookups share one snapshot and round trip. Prefer the original
+        # request when a duplicate event presents a different operation ID.
+        sql = ("SELECT operation_id, 0 AS lookup_order FROM bindings_qqofficial_ops"
+               " WHERE environment_id=? AND group_id=? AND request_key=?")
+        values = (environment_id, group_id, request_key)
+        if operation_id is not None:
+            sql += (" UNION ALL SELECT operation_id, 1 AS lookup_order FROM bindings_qqofficial_ops"
+                    " WHERE environment_id=? AND group_id=? AND operation_id=? ORDER BY lookup_order LIMIT 1")
+            values += (environment_id, group_id, uuid_value(operation_id))
         with self._transaction() as (_connection, cursor):
-            row = self._one(cursor, "SELECT operation_id FROM bindings_qqofficial_ops"
-                " WHERE environment_id=? AND group_id=? AND request_key=?",
-                (environment_id, group_id, request_key))
+            row = self._one(cursor, sql, values)
             return self._public_operation(self._operation(cursor, row["operation_id"], lock=False)) if row else None
 
     def resolve_operation(self, environment_id, group_id, prefix, *, requester=None, administrator=False):
@@ -885,10 +902,11 @@ class OfficialBindings:
             raise BindingError("INVALID_INPUT", "目标服务器不能重复。")
         intent = {"targets": sorted(fixed, key=lambda v: v["game_key"]),
                   "authorization": dict(authorization, policy_revision=revision), "target_server_ids": sorted(servers)}
-        return self._prepare(operation_id, request_key, {
+        operation, _ = self._prepare(operation_id, request_key, {
             "environment_id": environment_id, "group_id": group_id, "actor_kind": actor_kind,
             "actor_id": actor_id, "user_id": user_id, "server_id": None, "token_generation": None,
             "policy_revision": revision, "kind": kind, "intent": intent, "nickname_basis": None})
+        return operation
 
     def commit_unbind(self, *, environment_id, group_id, operation_id, policy_revision):
         environment_id, operation_id = uuid_value(environment_id), uuid_value(operation_id)
